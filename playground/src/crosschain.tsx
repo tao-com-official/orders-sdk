@@ -13,7 +13,9 @@ import {
   type OrderLegInput,
   type Quote,
 } from "@tao.com/orders-sdk";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import { TESTNET_CROSS_CHAIN_TOKENS as T } from "../../src/hotkeys";
 
 import { walletBalances } from "./chain";
 import { evmBalance, injectedWallet, keyWallet, ss58EvmAddresses, txLink, type EvmWallet } from "./evm";
@@ -50,12 +52,12 @@ const evm = (id: string, label: string, chainId: number, decimals: number, token
 // ponytail: decimals are static (USDC 6 everywhere); read them on chain if a token differs.
 export const ASSETS: Asset[] = [
   evm("sep-eth", "Sepolia ETH", 11155111, 18),
-  evm("sep-usdc", "Sepolia USDC", 11155111, 6, "0xe1487a31f96b4bb0013972bedc0e39f2fab7c500"),
+  evm("sep-usdc", "Sepolia USDC", 11155111, 6, T.sepoliaUsdc),
   evm("arb-eth", "Arb Sepolia ETH", 421614, 18),
-  evm("arb-usdc", "Arb Sepolia USDC", 421614, 6, "0xc14e25332cf9a8628ea7fcac0efeea0e7ef659b6"),
+  evm("arb-usdc", "Arb Sepolia USDC", 421614, 6, T.arbitrumSepoliaUsdc),
   evm("945-tao", "945 TAO", 945, 18),
-  evm("945-usdc", "945 USDC", 945, 6, "0x8330843ad094dfc5b22674630c3aea408c03425d"),
-  evm("945-wtao", "945 wTAO", 945, 18, "0x46ca12c03f61336aa9c45be7d4299e7456b07e79"),
+  evm("945-usdc", "945 USDC", 945, 6, T.subtensorEvmTestnetUsdc),
+  evm("945-wtao", "945 wTAO", 945, 18, T.subtensorEvmTestnetWtao),
   { id: "tao", label: "Bittensor TAO", urn: () => "urn:bittensor:testnet:native", decimals: 9 },
   { id: "alpha", label: "Bittensor Alpha", urn: (n) => `urn:bittensor:testnet:alpha:${n}`, decimals: 9 },
 ];
@@ -436,7 +438,7 @@ export function CrossChainForm({
         </div>
       )}
       <label className="field">
-        <span>Receiver ({fromEvm ? "SS58 coldkey" : "0x"}) — default: the other wallet</span>
+        <span>{`Receiver (${fromEvm ? "SS58 coldkey" : "0x"}), default: the other wallet`}</span>
         <input value={receiverText} placeholder={receiver} onChange={(e) => setReceiverText(e.target.value)} />
       </label>
       {derived !== undefined && (
@@ -451,7 +453,7 @@ export function CrossChainForm({
           Quote
         </button>
         <button className="primary" disabled={busy !== undefined} onClick={() => void place()}>
-          Sign &amp; place
+          {"Sign & place"}
         </button>
       </div>
       {busy !== undefined && <p className="muted">{busy}…</p>}
@@ -466,8 +468,8 @@ export function CrossChainForm({
             <p className={senderBalance.input < toUnits(amount, src.decimals) || senderBalance.gas === 0n ? "error" : "muted"}>
               Sender has {fromUnits(senderBalance.input, src.decimals)} {src.label}
               {senderBalance.gas !== undefined && ` · ${fromUnits(senderBalance.gas, 18)} gas coin`}
-              {senderBalance.input < toUnits(amount, src.decimals) && " — not enough to send"}
-              {senderBalance.gas === 0n && " — no gas"}
+              {senderBalance.input < toUnits(amount, src.decimals) && ": not enough to send"}
+              {senderBalance.gas === 0n && ": no gas"}
             </p>
           )}
           <Json value={quote.fees} />
@@ -497,7 +499,19 @@ function Runs(props: {
   const [trackId, setTrackId] = useState("");
   const [error, setError] = useState<string>();
 
+  const polling = useRef(false);
   const poll = useCallback(async () => {
+    // Balance reads on public RPCs can outlast the 5 s tick: never run two polls at once.
+    if (polling.current) return;
+    polling.current = true;
+    try {
+      await pollRuns();
+    } finally {
+      polling.current = false;
+    }
+  }, [runs, clientOf, session, update, note]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const pollRuns = async () => {
     for (const r of runs) {
       const client = clientOf(r);
       if (client === undefined || r.endedAt !== undefined) continue;
@@ -517,15 +531,18 @@ function Runs(props: {
         update(r.id, (x) => ({ ...x, error: errorText(e), ...(gone ? { endedAt: Date.now() } : {}) }));
       }
     }
-  }, [runs, clientOf, session, update, note]);
+  };
 
   // Poll every 5 s while any run can still change.
   const live = runs.some((r) => r.endedAt === undefined);
+  // The parent re-renders every second (countdowns), so the interval calls the latest poll through a ref.
+  const pollRef = useRef(poll);
+  pollRef.current = poll;
   useEffect(() => {
     if (!live) return;
-    const t = setInterval(() => void poll(), 5000);
+    const t = setInterval(() => void pollRef.current(), 5000);
     return () => clearInterval(t);
-  }, [live, poll]);
+  }, [live]);
 
   const act = async (action: () => Promise<unknown>) => {
     setError(undefined);
@@ -658,7 +675,7 @@ function Runs(props: {
           })}
           {runs.length === 0 && (
             <tr>
-              <td className="muted">No runs yet: pick a preset, quote, then sign &amp; place.</td>
+              <td className="muted">{"No runs yet: pick a preset, quote, then sign & place."}</td>
             </tr>
           )}
         </tbody>

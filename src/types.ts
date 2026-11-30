@@ -449,8 +449,8 @@ export interface OrderPage {
 
 /**
  * Turns the service's unsigned instruction into a signature the service accepts.
- * For `SUBSTRATE_EXTRINSIC` return the full signed extrinsic hex (immortal era, call
- * and extensions exactly as authored); for `RAW` return the signature over the payload bytes.
+ * For `SUBSTRATE_EXTRINSIC` return the full signed extrinsic hex (era, call and extensions
+ * exactly as authored); for `RAW` return the signature over the payload bytes.
  * For `EVM_TRANSACTION` (cross-chain from an EVM chain) send the transaction from `signerAddress`
  * on `payload.chainId`, wait for a successful receipt and return `{ type: "evm_tx_hash", value }`.
  * Throw if it reverted: an `approve` that did not land must not be followed by `open`.
