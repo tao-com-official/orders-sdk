@@ -96,3 +96,19 @@ export class UnexpectedResponseError extends Error {
     this.name = "UnexpectedResponseError";
   }
 }
+
+/**
+ * A cross-chain EVM step was not sent: its deadline is too close (or past). `open` mined after the
+ * order's fill deadline reverts on chain and still costs gas, so the SDK refuses before the wallet
+ * is asked. Nothing was sent; cancel the order (while `PENDING_SIGNATURES`) and quote again.
+ */
+export class SigningExpiredError extends Error {
+  /** The step's deadline. */
+  readonly deadline: Date;
+
+  constructor(step: string, deadline: Date) {
+    super(`${step} not sent: its deadline ${deadline.toISOString()} is too close`);
+    this.name = "SigningExpiredError";
+    this.deadline = deadline;
+  }
+}

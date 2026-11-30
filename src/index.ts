@@ -6,9 +6,11 @@ export {
   OrderServiceError,
   OrderServiceNetworkError,
   PreflightError,
+  SigningExpiredError,
   UnexpectedResponseError,
 } from "./errors.js";
 export { createWalletAuth } from "./auth.js";
+export { isCrossChain, openFillDeadline } from "./cross-chain.js";
 export type { ChallengeSigner, DelegateOptions, WalletAuth, WalletAuthOptions } from "./auth.js";
 export { ACCESS_TOKEN_TYPE, exchangeToken, TOKEN_EXCHANGE_GRANT } from "./token-exchange.js";
 export type { DelegateToken, TokenExchangeOptions } from "./token-exchange.js";

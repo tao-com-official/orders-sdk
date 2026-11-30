@@ -4,8 +4,10 @@ import { exchangeToken } from "./token-exchange.js";
 
 /**
  * Signs the exact challenge bytes with the wallet key and returns the signature as hex.
- * The service accepts sr25519 or ed25519. Sign the bytes verbatim: the server already wrapped
- * them as `<Bytes>…</Bytes>`, so do not wrap, hash or re-encode them.
+ * `SS58_42`: sr25519 or ed25519 over the bytes verbatim: the server already wrapped them as
+ * `<Bytes>…</Bytes>`, so do not wrap, hash or re-encode them.
+ * `ETH`: the bytes are the UTF-8 text of a SIWE (EIP-4361) message the server built; decode it and
+ * `personal_sign` (EIP-191) the text.
  */
 export type ChallengeSigner = (message: Uint8Array) => Promise<string> | string;
 
@@ -15,8 +17,13 @@ export interface WalletAuthOptions {
    * (production); pass `https://api.dev.tao.com` for testnet.
    */
   authBaseUrl?: string;
-  /** SS58 wallet address. It becomes the token's `username`, which the orders API requires to equal `signerAddress`. */
+  /**
+   * Wallet address: SS58, or `0x` with `walletType: "ETH"`. It becomes the token's `username`,
+   * which the orders API requires to equal `signerAddress`.
+   */
   address: string;
+  /** `ETH` signs in a `0x` wallet with SIWE (cross-chain orders from an EVM chain). Default `SS58_42`. */
+  walletType?: "SS58_42" | "ETH";
   sign: ChallengeSigner;
   fetch?: FetchLike;
   /**
@@ -152,7 +159,7 @@ export function createWalletAuth(options: WalletAuthOptions): WalletAuth {
 
   async function login(isRetry = false): Promise<Session> {
     // The service always answers 401 with the challenge, so 401 is the success path here.
-    const challenge = (await post("/auth", { type: "SS58_42", username: options.address }, [401])) as Challenge;
+    const challenge = (await post("/auth", { type: options.walletType ?? "SS58_42", username: options.address }, [401])) as Challenge;
     if (!challenge?.token_uri || !challenge.nonce || !challenge.session) {
       throw new AuthenticationError("PROTOCOL", "malformed challenge response", { body: challenge });
     }

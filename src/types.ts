@@ -19,19 +19,25 @@ export const MARKET_ORDER_TYPES = [
 ] as const;
 export type MarketOrderType = (typeof MARKET_ORDER_TYPES)[number];
 
+/** The type of every cross-chain order: a swap between an EVM chain (`urn:eip155:*`) and Bittensor. */
+export const CROSS_CHAIN_ORDER_TYPE = "cross_chain_swap";
+
+export type OrderType = MarketOrderType | typeof CROSS_CHAIN_ORDER_TYPE;
+
 /** The statuses `listOrders` can filter by. */
-export type ListableOrderStatus = "OPEN" | "SUBMITTED" | "FILLED" | "FAILED" | "CANCELLED" | "EXPIRED";
+export type ListableOrderStatus = "OPEN" | "SUBMITTED" | "FILLED" | "FAILED" | "CANCELLED" | "EXPIRED" | "REFUNDED";
 
 /**
  * An order's status. Besides the five lifecycle statuses, the service stores whatever the matcher
  * last reported, so an order can also read `CLAIMED` (the matcher picked it up), `ACCEPTED` (the
  * network accepted the transaction; it is not final yet) or `ERROR` (the matcher hit an error;
- * see the event's `failureReason`). `FILLED` and `FAILED` are the on-chain outcomes.
+ * see the event's `failureReason`). `FILLED` and `FAILED` are the on-chain outcomes. A cross-chain
+ * order can also end `REFUNDED`: not filled in time, its input paid back in USDC on the origin chain.
  */
 export type OrderStatus = ListableOrderStatus | "PENDING_SIGNATURES" | "CLAIMED" | "ACCEPTED" | "ERROR";
 
 /** Statuses an order does not leave. Anything else may still change: poll it. */
-export const TERMINAL_ORDER_STATUSES: readonly OrderStatus[] = ["FILLED", "FAILED", "CANCELLED", "EXPIRED"];
+export const TERMINAL_ORDER_STATUSES: readonly OrderStatus[] = ["FILLED", "FAILED", "CANCELLED", "EXPIRED", "REFUNDED"];
 
 export type OrderCategory = "BITTENSOR_LIMIT" | "BITTENSOR_MARKET" | "CROSS_CHAIN";
 
@@ -127,15 +133,20 @@ export interface AuthorLimitOrderRequest {
   limit: LimitInput;
 }
 
-export type ComponentRole = "SINGLE" | "ENTRY" | "STOP_LOSS" | "TAKE_PROFIT";
+/** `APPROVE` / `OPEN`: the EVM transactions of a cross-chain order from an EVM chain. */
+export type ComponentRole = "SINGLE" | "ENTRY" | "STOP_LOSS" | "TAKE_PROFIT" | "APPROVE" | "OPEN";
 
 /** One part of a limit order or plan, in `Order._embedded.components`. */
 export interface OrderComponent {
   role: ComponentRole;
-  type: MarketOrderType;
+  type: OrderType;
   status: OrderStatus;
   source: { currency: string; amount?: string; address?: string };
-  destination: { currency: string; amount?: string; address?: string };
+  destination: { currency: string; amount?: string; address?: string; account?: string };
+  /** `CROSS_CHAIN_SWAP` on a cross-chain component. */
+  activityType?: string;
+  /** A cross-chain EVM step: the hash of the transaction the wallet sent. */
+  signedInstruction?: EvmTxHash;
   limit?: OrderLimit;
   events?: OrderEvent[];
   items?: OrderItem[];
@@ -176,6 +187,11 @@ export interface NextSignature {
 export interface OrderLegInput {
   currency: string;
   address?: string;
+  /**
+   * Cross-chain only: the receiving coldkey (SS58) on a Bittensor destination leg. An EVM
+   * destination takes its `0x` receiver in `address`.
+   */
+  account?: string;
   limitPrice?: number;
 }
 
@@ -205,14 +221,24 @@ export interface SubstrateExtrinsicInstruction {
   mevEncryption?: boolean;
 }
 
-export type Instruction = RawInstruction | SubstrateExtrinsicInstruction;
+/**
+ * A cross-chain step from an EVM chain: one transaction the user's wallet signs and sends itself
+ * (an ERC-20 `approve`, then the settler's `open`). `value` is wei as a decimal string.
+ */
+export interface EvmTransactionInstruction {
+  type: "EVM_TRANSACTION";
+  payload: { chainId: number; to: string; data: string; value: string };
+  mevEncryption?: boolean;
+}
+
+export type Instruction = RawInstruction | SubstrateExtrinsicInstruction | EvmTransactionInstruction;
 
 /** The order envelope. Authored by the service, repeated verbatim on register. */
 export interface OrderEnvelope {
-  type: MarketOrderType;
+  type: OrderType;
   source: { currency: string; amount: string; address?: string; limitPrice?: number };
   /** `amount` is set on a receive-side order: the amount asked for. */
-  destination: { currency: string; amount?: string; address?: string; limitPrice?: number };
+  destination: { currency: string; amount?: string; address?: string; account?: string; limitPrice?: number };
   signerAddress: string;
   /** Set on a limit order or plan: the limit as the service resolved it. */
   limit?: OrderLimit;
@@ -237,6 +263,8 @@ export interface EstimatedFee {
 export interface Quote {
   amount: CurrencyAmount[];
   fees: EstimatedFee[];
+  /** Cross-chain only: the solver's quote is good until then. */
+  validUntil?: string;
 }
 
 /**
@@ -283,7 +311,7 @@ export interface AuthoredOrder {
   instruction: Instruction;
   /**
    * The link the signed order is posted back to (`_links.instruction.href`). Nothing exists on the
-   * server until it is: authoring is a dry run. `submitAuthored` and `registerOrder({ href })` follow it.
+   * server until it is: authoring is a dry run (except a cross-chain order, see `orderId`). `submitAuthored` and `registerOrder({ href })` follow it.
    */
   instructionHref?: string;
   /** From the `X-Provenance-Token` header. Single-use: pass it to `registerOrder`. */
@@ -294,6 +322,12 @@ export interface AuthoredOrder {
   quotes?: AuthoredQuote[];
   /** Failed pre-flight checks. Empty when the order passes; registering it with any is rejected. */
   warnings: PreflightWarning[];
+  /**
+   * Cross-chain only. Authoring a cross-chain order is not a dry run: the service already holds it
+   * as `PENDING_SIGNATURES` (and, from Bittensor, the account's nonce). This is its id, read from
+   * the provenance token, so it can be cancelled if it is never signed.
+   */
+  orderId?: string;
 }
 
 // ---- register / read -------------------------------------------------------
@@ -301,11 +335,20 @@ export interface AuthoredOrder {
 /** The signature schemes the service accepts. `ed25519` is what a Ledger signs with. */
 export type SignatureType = "sr25519" | "ed25519";
 
-export interface SignedInstruction {
+export interface Signature {
   type: SignatureType;
   /** 0x-prefixed hex. For SUBSTRATE_EXTRINSIC this is the whole signed extrinsic. */
   value: string;
 }
+
+/** What a signer returns for an `EVM_TRANSACTION`: the hash of the transaction it sent and saw succeed. */
+export interface EvmTxHash {
+  type: "evm_tx_hash";
+  /** `0x` + 64 hex. */
+  value: string;
+}
+
+export type SignedInstruction = Signature | EvmTxHash;
 
 export interface RegisterOrderRequest {
   /** `AuthoredOrder.instructionHref`. Only its path is used, against the client's `baseUrl`. Default `/orders/v2/orders`. */
@@ -320,6 +363,9 @@ export interface RegisterOrderRequest {
 
 export type OrderEventType =
   | "CREATED"
+  | "OPENED"
+  | "DESTINATION_FILLED"
+  | "REFUNDED"
   | "SUBMITTED"
   | "FILLED"
   | "FAILED"
@@ -349,10 +395,10 @@ export interface OrderItem {
 export interface Order {
   /** Parsed from `_links.self`. */
   id: string;
-  type: MarketOrderType;
+  type: OrderType;
   status: OrderStatus;
   source: { currency: string; amount?: string; address?: string; limitPrice?: number };
-  destination: { currency: string; amount?: string; address?: string; limitPrice?: number };
+  destination: { currency: string; amount?: string; address?: string; account?: string; limitPrice?: number };
   signerAddress: string;
   sourceSystem?: string;
   events?: OrderEvent[];
@@ -369,7 +415,7 @@ export interface Order {
 
 export interface OrderSummary {
   id: string;
-  type: MarketOrderType;
+  type: OrderType;
   status: OrderStatus;
   source: { currency: string; amount: string };
   destination: { currency: string; amount?: string };
@@ -381,8 +427,11 @@ export interface OrderSummary {
 
 export interface ListOrdersParams {
   status?: ListableOrderStatus;
-  orderType?: MarketOrderType;
-  /** Defaults to `BITTENSOR_MARKET`. `BITTENSOR_LIMIT` lists limit orders and plans. */
+  orderType?: OrderType;
+  /**
+   * Defaults to `BITTENSOR_MARKET`. `BITTENSOR_LIMIT` lists limit orders and plans, `CROSS_CHAIN`
+   * cross-chain swaps. Orders still `PENDING_SIGNATURES` are never listed.
+   */
   orderCategory?: OrderCategory;
   /** 1..100. Server default is 50. */
   limit?: number;
@@ -402,6 +451,9 @@ export interface OrderPage {
  * Turns the service's unsigned instruction into a signature the service accepts.
  * For `SUBSTRATE_EXTRINSIC` return the full signed extrinsic hex (immortal era, call
  * and extensions exactly as authored); for `RAW` return the signature over the payload bytes.
+ * For `EVM_TRANSACTION` (cross-chain from an EVM chain) send the transaction from `signerAddress`
+ * on `payload.chainId`, wait for a successful receipt and return `{ type: "evm_tx_hash", value }`.
+ * Throw if it reverted: an `approve` that did not land must not be followed by `open`.
  */
 export type InstructionSigner = (
   instruction: Instruction,
@@ -429,6 +481,12 @@ export interface SubmitAuthoredOptions {
   onComponentSigned?: (order: Order, signed: number) => void;
   idempotencyKey?: string;
   sourceSystem?: string;
+  /**
+   * Cross-chain from an EVM chain: refuse to send a transaction this close to its deadline
+   * (`open`: the order's fill deadline, read from the calldata; `approve`: the quote's
+   * `validUntil`). Default 60 000 ms. `open` mined after the deadline reverts and still costs gas.
+   */
+  deadlineMarginMs?: number;
 }
 
 // ---- high level ------------------------------------------------------------
@@ -450,6 +508,7 @@ export interface PlaceMarketOrderOptions {
   beforeSign?: (authored: AuthoredOrder) => void | Promise<void>;
   idempotencyKey?: string;
   sourceSystem?: string;
+  deadlineMarginMs?: SubmitAuthoredOptions["deadlineMarginMs"];
 }
 
 export interface StakeRootRequest {

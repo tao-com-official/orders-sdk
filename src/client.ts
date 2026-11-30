@@ -1,4 +1,5 @@
 import { PreflightError, UnexpectedResponseError } from "./errors.js";
+import { crossChainAuthored, isCrossChain, quoteCrossChain, resumeCrossChain, submitCrossChain } from "./cross-chain.js";
 import { DEFAULT_BASE_URL, Http, type AuthSource, type FetchLike } from "./http.js";
 import type {
   Amount,
@@ -181,13 +182,15 @@ function assertAmounts(request: AuthorOrderRequest | AuthorLimitOrderRequest, li
 }
 
 function wireLeg(
-  leg: { currency: string; amount?: Amount; address?: string; limitPrice?: number },
+  leg: { currency: string; amount?: Amount; address?: string; account?: string; limitPrice?: number },
   name: "source" | "destination",
 ) {
   return {
     currency: leg.currency,
     ...(leg.amount !== undefined ? { amount: wireAmount(leg.amount, `${name}.amount`) } : {}),
     ...(leg.address !== undefined ? { address: leg.address } : {}),
+    // Cross-chain only (a Bittensor receiver's coldkey); never set on a market or limit order.
+    ...(leg.account !== undefined ? { account: leg.account } : {}),
     ...(leg.limitPrice !== undefined ? { limitPrice: wireSlippage(leg.limitPrice, `${name}.limitPrice`) } : {}),
   };
 }
@@ -278,6 +281,7 @@ export class OrderServiceClient {
     const instructionHref = body._links?.instruction?.href;
     return {
       order: body.order,
+      ...(isCrossChain(request) ? crossChainAuthored(body.order, provenanceToken) : {}),
       instruction: body.instruction,
       provenanceToken,
       ...(instructionHref !== undefined ? { instructionHref } : {}),
@@ -298,6 +302,15 @@ export class OrderServiceClient {
    * asking the user to sign: such an order would be rejected.
    */
   async getQuote(input: AuthorOrderRequest): Promise<Quote & { warnings: PreflightWarning[] }> {
+    // Authoring a cross-chain order opens it (and holds the Bittensor nonce): quote without one.
+    if (isCrossChain(input)) {
+      const request = this.withHotkey(input);
+      assertAmounts(request, undefined);
+      return quoteCrossChain(this.http, {
+        source: wireLeg(request.source, "source"),
+        destination: wireLeg(request.destination, "destination"),
+      });
+    }
     const { quotes, warnings } = await this.authorOrder(input);
     const quote = quotes?.[0];
     if (quote?.amount === undefined) throw new UnexpectedResponseError("order service returned no quote for this order");
@@ -358,15 +371,20 @@ export class OrderServiceClient {
     return nextSignature !== undefined ? { ...order, nextSignature } : order;
   }
 
-  /** Allowed while `OPEN` or `PENDING_SIGNATURES`; otherwise throws `OrderServiceError` with code `cancel-not-allowed`. */
+  /**
+   * Allowed while `OPEN` or `PENDING_SIGNATURES` (a cross-chain order: only `PENDING_SIGNATURES`);
+   * otherwise throws `OrderServiceError` with code `cancel-not-allowed`.
+   */
   async cancelOrder(orderId: string): Promise<Order> {
-    const { body } = await this.http.request<Omit<Order, "id">>({
+    const { status, body } = await this.http.request<Omit<Order, "id">>({
       method: "PUT",
       path: `${BASE}/orders/${encodeURIComponent(orderId)}/cancel`,
       authenticated: true,
       // The service answers 415 to a PUT with no content type, and 400 to an empty JSON body.
       body: {},
     });
+    // A cross-chain cancel answers 204 with no body.
+    if (status === 204) return this.getOrder(orderId);
     return withId(body);
   }
 
@@ -442,7 +460,8 @@ export class OrderServiceClient {
   }
 
   private async place(request: PlaceMarketOrderRequest | PlaceLimitOrderRequest): Promise<Order> {
-    const { signer, idempotencyKey, sourceSystem, beforeSign, onComponentSigned, ...authorRequest } = request;
+    const { signer, idempotencyKey, sourceSystem, beforeSign, onComponentSigned, deadlineMarginMs, ...authorRequest } =
+      request;
     const authored = await this.authorOrder(authorRequest as AuthorOrderRequest | AuthorLimitOrderRequest);
     assertPreflight(authored);
     await beforeSign?.(authored);
@@ -451,6 +470,7 @@ export class OrderServiceClient {
       ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
       ...(sourceSystem !== undefined ? { sourceSystem } : {}),
       ...(onComponentSigned !== undefined ? { onComponentSigned } : {}),
+      ...(deadlineMarginMs !== undefined ? { deadlineMarginMs } : {}),
     });
   }
 
@@ -460,6 +480,7 @@ export class OrderServiceClient {
    */
   async submitAuthored(authored: AuthoredOrder, options: SubmitAuthoredOptions): Promise<Order> {
     assertPreflight(authored);
+    if (isCrossChain(authored.order)) return submitCrossChain(this, authored, options);
     const signedInstruction = await options.signer(authored.instruction, {
       signerAddress: authored.order.signerAddress,
       order: authored.order,
@@ -499,6 +520,15 @@ export class OrderServiceClient {
     return order;
   }
 
+  /**
+   * Send the next EVM step of a cross-chain order whose earlier step was accepted (the page was
+   * closed after `approve`). Throws `SigningExpiredError`, without sending, once the step's deadline
+   * is too close: then the order can only be cancelled.
+   */
+  resumeCrossChain(orderId: string, options: SubmitAuthoredOptions): Promise<Order> {
+    return resumeCrossChain(this, orderId, options);
+  }
+
   /** Stake TAO to Root (SN0). The network fee comes out of `amount`. */
   stakeToRoot(request: StakeRootRequest): Promise<Order> {
     const { amount, hotkey, ...rest } = request;
@@ -532,7 +562,9 @@ export class OrderServiceClient {
     ) {
       return request;
     }
-    const hotkey = request.source.address ?? request.destination.address ?? this.defaultHotkey;
+    // A cross-chain EVM receiver (`0x`) is not a hotkey: only the default fills in for it.
+    const ss58 = (address: string | undefined) => (address?.startsWith("0x") ? undefined : address);
+    const hotkey = ss58(request.source.address) ?? ss58(request.destination.address) ?? this.defaultHotkey;
     if (hotkey === undefined) {
       throw new Error(
         "No validator hotkey: pass `hotkey` (or an address on the alpha leg), or set `hotkey` on the client.",
