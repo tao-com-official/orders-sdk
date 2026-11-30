@@ -11,7 +11,8 @@ import {
 import { Fragment, StrictMode, useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 
-import { CrossChainForm, errorText, fromRao, Json, LimitForm, MarketForm, save, saved, type Session } from "./forms";
+import { errorText, fromRao, Json, LimitForm, MarketForm, save, saved, type Session } from "./forms";
+import { assetOf, CrossChainForm, fromUnits, type EvmSession } from "./crosschain";
 import { MARKET_SENTINEL, MarketMaker, PriceChart } from "./mover";
 import { walletBalances, type Stake } from "./chain";
 import { extensionAccounts, extensionWallet, installedExtensions, seedWallet, type Wallet } from "./signers";
@@ -137,7 +138,7 @@ function Connect({ onSession }: { onSession: (session: Session) => void }) {
       save("extension", extension);
       save("hotkey", hotkey.trim());
       setSeed("");
-      onSession({ client, wallet, network, rpc, hotkey: hotkey.trim() });
+      onSession({ client, wallet, network, rpc, hotkey: hotkey.trim(), http: { baseUrl, fetch } });
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -237,10 +238,12 @@ const pushRef: { current: (e: LogEntry) => void } = { current: () => {} };
 // A plan (Profit Lock, Market Buy, a Limit Buy with SL/TP) lists as one row with the plan's limit;
 // its components are in getOrder.
 const isPlan = (o: OrderSummary) =>
-  o.limit !== undefined &&
-  (o.limit.type === "PROFIT_LOCK" || o.limit.type === "MARKET_BUY" || o.limit.stopLoss !== undefined || o.limit.takeProfit !== undefined);
+  o.type === "cross_chain_swap" ||
+  (o.limit !== undefined &&
+  (o.limit.type === "PROFIT_LOCK" || o.limit.type === "MARKET_BUY" || o.limit.stopLoss !== undefined || o.limit.takeProfit !== undefined));
 
 const short = (urn: string) => {
+  if (urn.startsWith("urn:eip155:")) return assetOf(urn)?.label ?? urn;
   const parts = urn.split(":");
   return parts[parts.length - 1] === "native" ? "TAO" : `α${parts[parts.length - 1]}`;
 };
@@ -293,8 +296,15 @@ function Balances({ session, refresh }: { session: Session; refresh: number }) {
   );
 }
 
-function History({ session, refresh }: { session: Session; refresh: number }) {
+/** Amounts in their own decimals: rao on Bittensor, wei / USDC units on an EVM chain. */
+const amountOf = (value: string | undefined, urn: string) =>
+  urn.startsWith("urn:eip155:") ? fromUnits(value, assetOf(urn)?.decimals ?? 18) : fromRao(value);
+
+function History({ session, evm, refresh }: { session: Session; evm: EvmSession | undefined; refresh: number }) {
   const [tab, setTab] = useState<"orders" | "activity">("orders");
+  // Orders are listed per wallet token: an EVM wallet owns its cross-chain orders from an EVM chain.
+  const [owner, setOwner] = useState<"ss58" | "evm">("ss58");
+  const client = owner === "evm" && evm !== undefined ? evm.client : session.client;
   const [orders, setOrders] = useState<OrderSummary[]>([]);
   const [activity, setActivity] = useState<Transaction[]>([]);
   const [cursor, setCursor] = useState<string>();
@@ -309,13 +319,13 @@ function History({ session, refresh }: { session: Session; refresh: number }) {
   const readLegs = useCallback(
     async (id: string) => {
       try {
-        const order = await session.client.getOrder(id);
+        const order = await client.getOrder(id);
         setLegs((all) => (id in all ? { ...all, [id]: order._embedded?.components ?? [] } : all));
       } catch (e) {
         setLegs((all) => (id in all ? { ...all, [id]: errorText(e) } : all));
       }
     },
-    [session],
+    [client],
   );
   const toggle = (id: string) => {
     if (id in legs) {
@@ -334,11 +344,12 @@ function History({ session, refresh }: { session: Session; refresh: number }) {
     setError(undefined);
     try {
       if (tab === "orders") {
-        const [market, limit] = await Promise.all([
-          session.client.listOrders({ orderCategory: "BITTENSOR_MARKET", limit: 25 }),
-          session.client.listOrders({ orderCategory: "BITTENSOR_LIMIT", limit: 25 }),
-        ]);
-        setOrders([...market.orders, ...limit.orders].sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
+        const pages = await Promise.all(
+          (client === session.client ? (["BITTENSOR_MARKET", "BITTENSOR_LIMIT", "CROSS_CHAIN"] as const) : (["CROSS_CHAIN"] as const)).map(
+            (orderCategory) => client.listOrders({ orderCategory, limit: 25 }),
+          ),
+        );
+        setOrders(pages.flatMap((p) => p.orders).sort((a, b) => b.createdAt.localeCompare(a.createdAt)));
       } else {
         const page = await session.client.listTransactions(session.wallet.address, { limit: 25 });
         setActivity(page.transactions);
@@ -348,7 +359,7 @@ function History({ session, refresh }: { session: Session; refresh: number }) {
     } catch (e) {
       setError(errorText(e));
     }
-  }, [session, tab]);
+  }, [session, client, tab]);
 
   useEffect(() => {
     void load();
@@ -374,7 +385,7 @@ function History({ session, refresh }: { session: Session; refresh: number }) {
 
   const open = async (id: string) => {
     try {
-      setDetail(await session.client.getOrder(id));
+      setDetail(await client.getOrder(id));
     } catch (e) {
       setError(errorText(e));
     }
@@ -382,7 +393,7 @@ function History({ session, refresh }: { session: Session; refresh: number }) {
 
   const cancel = async (id: string) => {
     try {
-      await session.client.cancelOrder(id);
+      await client.cancelOrder(id);
       await load();
     } catch (e) {
       setError(errorText(e));
@@ -396,9 +407,15 @@ function History({ session, refresh }: { session: Session; refresh: number }) {
           <button className={tab === "orders" ? "active" : ""} onClick={() => setTab("orders")}>
             Orders
           </button>
-          <button className={tab === "activity" ? "active" : ""} onClick={() => setTab("activity")}>
+          <button className={tab === "activity" ? "active" : ""} onClick={() => (setTab("activity"), setOwner("ss58"))}>
             Activity
           </button>
+          {evm !== undefined && tab === "orders" && (
+            <select value={owner} onChange={(e) => setOwner(e.target.value as "ss58" | "evm")} title="Whose orders">
+              <option value="ss58">ss58</option>
+              <option value="evm">0x</option>
+            </select>
+          )}
         </nav>
         <span className="muted">
           {live ? "live · " : ""}
@@ -431,7 +448,7 @@ function History({ session, refresh }: { session: Session; refresh: number }) {
                 <td>
                   {o.limit?.type ?? o.type}
                   <div className="muted">
-                    {fromRao(o.source.amount)} {short(o.source.currency)} → {short(o.destination.currency)}
+                    {amountOf(o.source.amount, o.source.currency)} {short(o.source.currency)} → {short(o.destination.currency)}
                   </div>
                 </td>
                 <td className="muted">{new Date(o.createdAt).toLocaleString()}</td>
@@ -463,8 +480,10 @@ function History({ session, refresh }: { session: Session; refresh: number }) {
                     </td>
                     <td>
                       {c.role} · {c.limit?.type ?? c.type}
+                      {c.signedInstruction !== undefined && <code> {c.signedInstruction.value.slice(0, 10)}…</code>}
+                      {c.events?.filter((e) => e.failureReason !== undefined).map((e) => ` · ${e.type}: ${e.failureReason}`)}
                       <div className="muted">
-                        {c.source.amount !== undefined ? `${fromRao(c.source.amount)} ` : ""}
+                        {c.source.amount !== undefined ? `${amountOf(c.source.amount, c.source.currency)} ` : ""}
                         {short(c.source.currency)} → {short(c.destination.currency)}
                         {c.limit?.triggerPrice !== undefined &&
                           (c.limit.triggerPrice.value === MARKET_SENTINEL
@@ -537,6 +556,7 @@ const TABS = { market: "Market", limit: "Limit", crosschain: "Cross-chain" } as 
 
 function App() {
   const [session, setSession] = useState<Session>();
+  const [evm, setEvm] = useState<EvmSession>();
   const [tab, setTab] = useState<keyof typeof TABS>(saved("tab", "market") as keyof typeof TABS);
   const [refresh, setRefresh] = useState(0);
   const [log, setLog] = useState<LogEntry[]>([]);
@@ -550,7 +570,7 @@ function App() {
         {session !== undefined && (
           <span className="muted">
             {session.network} · {session.wallet.label} · <code>{session.wallet.address}</code>{" "}
-            <button onClick={() => setSession(undefined)}>Disconnect</button>
+            <button onClick={() => (setSession(undefined), setEvm(undefined))}>Disconnect</button>
           </span>
         )}
       </header>
@@ -578,13 +598,13 @@ function App() {
             </nav>
             {tab === "market" && <MarketForm session={session} onPlaced={placed} />}
             {tab === "limit" && <LimitForm session={session} onPlaced={placed} />}
-            {tab === "crosschain" && <CrossChainForm />}
+            {tab === "crosschain" && <CrossChainForm session={session} evm={evm} onEvm={setEvm} onPlaced={placed} />}
           </div>
           <MarketMaker session={session} onMoved={placed} />
           </div>
           <div className="stack">
             <Balances session={session} refresh={refresh} />
-            <History session={session} refresh={refresh} />
+            <History session={session} evm={evm} refresh={refresh} />
           </div>
         </main>
       )}

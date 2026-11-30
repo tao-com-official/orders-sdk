@@ -20,6 +20,8 @@ export interface Session {
   rpc: string;
   /** The default validator hotkey: orders and the testnet market maker both use it. */
   hotkey: string;
+  /** The service origin and the logging fetch, for a second (EVM) wallet's client. */
+  http: { baseUrl: string; fetch: typeof fetch };
 }
 
 // ---- helpers ---------------------------------------------------------------
@@ -422,16 +424,6 @@ export function LimitForm({ session, onPlaced }: { session: Session; onPlaced: (
       </div>
       {view}
       {authored !== undefined && <Authored authored={authored} />}
-    </section>
-  );
-}
-
-// ---- cross-chain -----------------------------------------------------------
-
-export function CrossChainForm() {
-  return (
-    <section>
-      <p className="muted">Cross-chain swaps are not in the SDK yet. This tab fills in when they are.</p>
     </section>
   );
 }
