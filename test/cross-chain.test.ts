@@ -250,6 +250,35 @@ describe("EVM source", () => {
   });
 });
 
+describe("EVM to EVM across networks", () => {
+  it("Sepolia ETH to 945 TAO: quoted from /quote, opened on Sepolia, the 0x receiver in destination.address", async () => {
+    const legs = {
+      source: { currency: "urn:eip155:11155111:native", amount: "1000000000000000" },
+      destination: { currency: "urn:eip155:945:native", address: EVM_SIGNER },
+    };
+    const { fetch, calls } = fakeFetch(
+      hal(200, { quotes: [{ amount: [{ value: "1", currency: "urn:eip155:945:native" }], fees: [] }] }),
+      hal(
+        200,
+        { order: { ...legs, signerAddress: EVM_SIGNER }, instruction: { ...evmTx(OPEN_DATA), payload: { ...evmTx(OPEN_DATA).payload, value: "1000000000000000" } } },
+        { "x-provenance-token": token("ord-3", "OPEN") },
+      ),
+      hal(201, order("OPEN")),
+    );
+    const c = client(fetch);
+    await c.getQuote({ signerAddress: EVM_SIGNER, ...legs });
+    expect(calls[0]?.url.pathname).toBe("/orders/v2/quote");
+    const signer = vi.fn<InstructionSigner>(async () => ({ type: "evm_tx_hash", value: TX2 }));
+    await c.placeMarketOrder({ signerAddress: EVM_SIGNER, ...legs, signer });
+    expect(calls[1]?.body).toMatchObject({ destination: { currency: "urn:eip155:945:native", address: EVM_SIGNER } });
+    expect(calls[2]?.body).toMatchObject({
+      order: { type: "cross_chain_swap", destination: { address: EVM_SIGNER } },
+      signedInstruction: { type: "evm_tx_hash", value: TX2 },
+    });
+    expect(signer).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("a sent transaction is never lost", () => {
   const request = {
     signerAddress: EVM_SIGNER,

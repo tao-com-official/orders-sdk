@@ -101,11 +101,14 @@ const PRESETS: Preset[] = [
   { name: "3 · Sepolia ETH → Alpha", from: "sep-eth", to: "alpha", amount: "0.001" },
   { name: "4a · Arb Sepolia ETH → TAO", from: "arb-eth", to: "tao", amount: "0.001" },
   { name: "4b · Arb Sepolia USDC → Alpha", from: "arb-usdc", to: "alpha", amount: "1" },
-  // From Subtensor EVM with an EVM wallet. The service takes one EVM leg and one Bittensor leg only,
-  // so 945 → Sepolia is not a cross-chain swap; 945 → Bittensor is.
-  { name: "5 · 945 TAO → TAO", from: "945-tao", to: "tao", amount: "0.01" },
-  { name: "6 · 945 USDC → TAO", from: "945-usdc", to: "tao", amount: "1" },
-  { name: "7 · 945 wTAO → Alpha", from: "945-wtao", to: "alpha", amount: "0.01" },
+  // EVM ↔ EVM across networks (order-service D1 amendment): Subtensor EVM 945 and back. A swapped
+  // source needs a USD reference (TAO sold on 945, a TAO output or a USDC output), so wTAO goes to USDC.
+  // 945 ↔ Bittensor is one network (`same_chain`): not a preset.
+  { name: "5 · 945 TAO → Sepolia ETH", from: "945-tao", to: "sep-eth", amount: "0.01" },
+  { name: "6 · 945 USDC → Sepolia USDC", from: "945-usdc", to: "sep-usdc", amount: "1" },
+  { name: "7 · 945 wTAO → Arb Sepolia USDC", from: "945-wtao", to: "arb-usdc", amount: "0.01" },
+  { name: "7b · Sepolia ETH → 945 TAO", from: "sep-eth", to: "945-tao", amount: "0.001" },
+  { name: "7c · Sepolia USDC → 945 USDC", from: "sep-usdc", to: "945-usdc", amount: "1" },
   { name: "8 · TAO (ss58) → Sepolia ETH", from: "tao", to: "sep-eth", amount: "0.01" },
   { name: "9 · TAO (ss58) → Arb Sepolia USDC", from: "tao", to: "arb-usdc", amount: "0.01" },
   { name: "10 · Alpha (ss58) → Sepolia ETH", from: "alpha", to: "sep-eth", amount: "0.01" },
@@ -266,8 +269,10 @@ export function CrossChainForm({
   const fromEvm = src.chainId !== undefined;
   const ss58 = session.wallet.address;
   const evmAddress = evmSession?.wallet.address;
-  // The receiver defaults to the other wallet: EVM source → this SS58 account, Bittensor source → the EVM wallet.
-  const receiver = receiverText.trim() || (fromEvm ? ss58 : (evmAddress ?? ""));
+  // The receiver is on the destination's side: a Bittensor coldkey (this SS58 account by default) or
+  // a 0x address (the EVM wallet by default, also for EVM → EVM).
+  const toEvm = dst.chainId !== undefined;
+  const receiver = receiverText.trim() || (toEvm ? (evmAddress ?? "") : ss58);
   const derived = fromEvm ? undefined : ss58EvmAddresses(ss58);
 
   const legs = (): { source: OrderLegInput & { amount: bigint }; destination: OrderLegInput } => ({
@@ -278,9 +283,9 @@ export function CrossChainForm({
     },
     destination: {
       currency: dst.urn(n),
-      // EVM source: a Bittensor receiver's coldkey goes in `account`, an Alpha hotkey in `address`.
-      // Bittensor source: the 0x receiver goes in `address`.
-      ...(fromEvm ? { account: receiver, ...(dst.id === "alpha" ? { address: hotkey } : {}) } : { address: receiver }),
+      // A Bittensor destination: the coldkey in `account`, an Alpha hotkey in `address`.
+      // An EVM destination (from Bittensor or another EVM chain): the 0x receiver in `address`.
+      ...(toEvm ? { address: receiver } : { account: receiver, ...(dst.id === "alpha" ? { address: hotkey } : {}) }),
     },
   });
 
@@ -314,9 +319,12 @@ export function CrossChainForm({
     setSenderBalance({ input, ...(gas !== undefined ? { gas } : {}) });
   };
 
-  // The service quotes one EVM leg against one Bittensor leg only.
+  // Cross-chain is an EVM leg against a leg on another network. Bittensor and its Subtensor EVM
+  // (945) are one network: the service answers those pairs `same_chain` (order-service D1 amendment).
   const assertPair = () => {
-    if ((src.chainId !== undefined) === (dst.chainId !== undefined)) throw new Error("Pick one EVM asset and one Bittensor asset");
+    const network = (a: Asset) => a.chainId ?? 945;
+    if (src.chainId === undefined && dst.chainId === undefined) throw new Error("One side must be an EVM asset");
+    if (network(src) === network(dst)) throw new Error("Both sides are on one network: not a cross-chain swap");
   };
 
   const getQuote = () =>
@@ -457,7 +465,7 @@ export function CrossChainForm({
         </div>
       )}
       <label className="field">
-        <span>{`Receiver (${fromEvm ? "SS58 coldkey" : "0x"}), default: the other wallet`}</span>
+        <span>{`Receiver (${toEvm ? "0x" : "SS58 coldkey"}), default: your wallet on that side`}</span>
         <input value={receiverText} placeholder={receiver} onChange={(e) => setReceiverText(e.target.value)} />
       </label>
       {derived !== undefined && (
