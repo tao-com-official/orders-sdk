@@ -80,6 +80,15 @@ describe("login", () => {
     expect(Array.from(sign.mock.calls[0]![0])).toEqual(Array.from(NONCE_BYTES));
   });
 
+  it("ETH wallet: asks for a SIWE challenge with type ETH and the 0x username", async () => {
+    const s = server([challenge(), tokens("jwt-eth")]);
+    const address = "0x00000000000000000000000000000000000000aA";
+    const auth = createWalletAuth({ authBaseUrl: BASE, address, walletType: "ETH", sign: () => "0x01", fetch: s.fetch });
+    expect(await auth.getToken()).toBe("jwt-eth");
+    expect(s.calls[0]).toEqual({ path: "/auth", body: { type: "ETH", username: address } });
+    expect(s.calls[1]?.body.username).toBe(address);
+  });
+
   it("existing wallet: bare /auth/challenge, and an already 0x-prefixed signature is not doubled", async () => {
     const { auth, calls } = make([challenge(), tokens("jwt-1")], { sign: () => "0xbeef" });
     await auth.getToken();

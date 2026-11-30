@@ -84,3 +84,7 @@ button { cursor: pointer; transition: transform 80ms ease, filter 80ms ease, bac
 button:hover:not(:disabled) { filter: brightness(0.95); }
 button:active:not(:disabled) { transform: scale(0.94); filter: brightness(0.85); }
 button:disabled { cursor: default; }
+.field.wide { flex: 3 1 320px; }
+.presets { display: flex; flex-wrap: wrap; gap: 4px; }
+.presets button.active { border-color: var(--accent); color: var(--accent); }
+.status.REFUNDED { color: var(--muted); }
