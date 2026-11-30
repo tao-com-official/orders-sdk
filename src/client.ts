@@ -383,7 +383,7 @@ export class OrderServiceClient {
       // The service answers 415 to a PUT with no content type, and 400 to an empty JSON body.
       body: {},
     });
-    // A cross-chain cancel answers 204 with no body.
+    // The service answers 204 with no body: read the order back.
     if (status === 204) return this.getOrder(orderId);
     return withId(body);
   }
@@ -523,9 +523,10 @@ export class OrderServiceClient {
   /**
    * Send the next EVM step of a cross-chain order whose earlier step was accepted (the page was
    * closed after `approve`). Throws `SigningExpiredError`, without sending, once the step's deadline
-   * is too close: then the order can only be cancelled.
+   * is too close: then the order can only be cancelled. With `txHash` (from a `CrossChainStepError`)
+   * the step already sent is posted and nothing new is sent.
    */
-  resumeCrossChain(orderId: string, options: SubmitAuthoredOptions): Promise<Order> {
+  resumeCrossChain(orderId: string, options: SubmitAuthoredOptions & { txHash?: string }): Promise<Order> {
     return resumeCrossChain(this, orderId, options);
   }
 

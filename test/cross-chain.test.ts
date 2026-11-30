@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  CrossChainStepError,
   OrderServiceClient,
   SigningExpiredError,
   UnexpectedResponseError,
@@ -246,6 +247,76 @@ describe("EVM source", () => {
     const resumed = await client(fetch).resumeCrossChain("ord-1", { signer });
     expect(resumed.status).toBe("OPEN");
     expect(calls[1]?.url.pathname).toBe("/orders/v2/orders/ord-1/components");
+  });
+});
+
+describe("a sent transaction is never lost", () => {
+  const request = {
+    signerAddress: EVM_SIGNER,
+    source: { currency: "urn:eip155:11155111:native", amount: "1" },
+    destination: { currency: TAO, account: SS58 },
+  };
+  const authorOpen = () =>
+    hal(
+      200,
+      { order: { ...intentOrder, source: request.source }, instruction: evmTx(OPEN_DATA), quotes: [] },
+      { "x-provenance-token": token("ord-1", "OPEN") },
+    );
+  const problem503 = () =>
+    new Response(JSON.stringify({ type: `${BASE}/problems/x`, title: "Down", status: 503, detail: "down" }), {
+      status: 503,
+      headers: { "content-type": "application/problem+json" },
+    });
+
+  it("register fails after open mined: the error keeps the hash, retry posts it with the same key", async () => {
+    const { fetch, calls } = fakeFetch(authorOpen(), problem503(), hal(201, order("OPEN")));
+    const c = client(fetch);
+    const signer = vi.fn<InstructionSigner>(async () => ({ type: "evm_tx_hash", value: TX2 }));
+    const error = await c.submitAuthored(await c.authorOrder(request), { signer }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(CrossChainStepError);
+    expect((error as CrossChainStepError).txHash).toBe(TX2);
+    expect((error as CrossChainStepError).orderId).toBe("ord-1");
+    expect((await (error as CrossChainStepError).retry()).status).toBe("OPEN");
+    expect(signer).toHaveBeenCalledTimes(1);
+    expect(calls[2]?.body).toMatchObject({ signedInstruction: { type: "evm_tx_hash", value: TX2 } });
+    expect(calls[2]?.headers.get("idempotency-key")).toBe(calls[1]?.headers.get("idempotency-key"));
+  });
+
+  it("a signer that sent but could not confirm: the error keeps its txHash", async () => {
+    const { fetch } = fakeFetch(authorOpen());
+    const c = client(fetch);
+    const signer: InstructionSigner = async () => {
+      throw Object.assign(new Error("receipt timeout"), { txHash: TX2 });
+    };
+    const error = await c.submitAuthored(await c.authorOrder(request), { signer }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(CrossChainStepError);
+    expect((error as CrossChainStepError).txHash).toBe(TX2);
+  });
+
+  it("resume with a sent hash posts it and never calls the signer", async () => {
+    const pending = order("PENDING_SIGNATURES", {
+      _links: { self: { href: `${BASE}/orders/v2/orders/ord-1` }, instruction: { href: `${BASE}/orders/v2/orders/ord-1/components` } },
+      _embedded: { components: [{ role: "APPROVE" }] },
+      instruction: evmTx(withDeadline(1)),
+    });
+    const { fetch, calls } = fakeFetch(hal(200, pending, { "x-provenance-token": "t" }), hal(201, order("OPEN")));
+    const signer = vi.fn<InstructionSigner>();
+    const resumed = await client(fetch).resumeCrossChain("ord-1", { signer, txHash: TX2 });
+    expect(resumed.status).toBe("OPEN");
+    expect(signer).not.toHaveBeenCalled();
+    expect(calls[1]?.body).toEqual({ signedInstruction: { type: "evm_tx_hash", value: TX2 } });
+  });
+
+  it("refuses a step on another chain than the source, before the wallet", async () => {
+    const { fetch } = fakeFetch(
+      hal(200, { order: intentOrder, instruction: { ...evmTx(OPEN_DATA), payload: { ...evmTx(OPEN_DATA).payload, chainId: 1 } } }, {
+        "x-provenance-token": "t",
+      }),
+    );
+    const c = client(fetch);
+    const signer = vi.fn<InstructionSigner>();
+    await expect(c.submitAuthored(await c.authorOrder(request), { signer })).rejects.toBeInstanceOf(UnexpectedResponseError);
+    expect(signer).not.toHaveBeenCalled();
   });
 });
 

@@ -453,7 +453,10 @@ export interface OrderPage {
  * exactly as authored); for `RAW` return the signature over the payload bytes.
  * For `EVM_TRANSACTION` (cross-chain from an EVM chain) send the transaction from `signerAddress`
  * on `payload.chainId`, wait for a successful receipt and return `{ type: "evm_tx_hash", value }`.
- * Throw if it reverted: an `approve` that did not land must not be followed by `open`.
+ * Return the hash of the transaction that mined (a sped-up replacement's, not the original's), and
+ * throw if it reverted or was cancelled: an `approve` that did not land must not be followed by
+ * `open`. If it was sent but you cannot confirm it, throw an error with a `txHash` property: the SDK
+ * then raises `CrossChainStepError`, which posts that hash rather than sending again.
  */
 export type InstructionSigner = (
   instruction: Instruction,

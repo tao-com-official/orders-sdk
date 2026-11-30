@@ -1,6 +1,6 @@
 // Cross-chain swaps: an EVM chain (`urn:eip155:*`) to Bittensor and back. Kept apart from the
 // market and limit paths on purpose: the client only dispatches here when a leg is on an EVM chain.
-import { SigningExpiredError, UnexpectedResponseError } from "./errors.js";
+import { CrossChainStepError, SigningExpiredError, UnexpectedResponseError } from "./errors.js";
 import type { Http } from "./http.js";
 import type {
   AuthoredOrder,
@@ -93,27 +93,77 @@ function assertInTime(instruction: Instruction, validUntil: string | undefined, 
   if (deadline !== undefined && now > deadline.getTime() - marginMs) throw new SigningExpiredError(step, deadline);
 }
 
-async function sign(options: SubmitAuthoredOptions, instruction: Instruction, order: OrderEnvelope, validUntil?: string) {
-  assertInTime(instruction, validUntil, options.deadlineMarginMs ?? 60_000, Date.now());
-  const signed = await options.signer(instruction, { signerAddress: order.signerAddress, order });
-  if (instruction.type === "EVM_TRANSACTION" ? signed.type !== "evm_tx_hash" : signed.type === "evm_tx_hash") {
-    throw new TypeError(`signer returned ${signed.type} for a ${instruction.type} instruction`);
+/** An EVM step must run on the source leg's chain: never let a wallet send it anywhere else. */
+function assertSourceChain(instruction: Instruction, order: OrderEnvelope): void {
+  if (instruction.type !== "EVM_TRANSACTION") return;
+  const chain = /^urn:eip155:(\d+):/.exec(order.source.currency)?.[1];
+  if (chain !== String(instruction.payload.chainId)) {
+    throw new UnexpectedResponseError(`EVM step on chain ${instruction.payload.chainId}, but the source is ${order.source.currency}`);
   }
-  return signed;
 }
 
 /**
- * Pick up an order from an EVM chain whose first step was accepted but whose next one was not sent
- * (the page closed after `approve`). The deadline guard still applies, so past it this throws
- * `SigningExpiredError` and the order can only be cancelled.
+ * Get the step signed (an EVM step: sent and mined), post it, then `then` the order. Once a
+ * transaction is out, a failure to record it keeps its hash in a `CrossChainStepError`, whose
+ * `retry` posts the same hash again instead of sending a new transaction.
+ */
+async function signAndPost(
+  options: SubmitAuthoredOptions,
+  step: { instruction: Instruction; order: OrderEnvelope; validUntil?: string; orderId?: string },
+  post: (signed: SignedInstruction) => Promise<Order>,
+  then: (order: Order) => Promise<Order>,
+): Promise<Order> {
+  const { instruction, order } = step;
+  assertSourceChain(instruction, order);
+  assertInTime(instruction, step.validUntil, options.deadlineMarginMs ?? 60_000, Date.now());
+  const retryWith = (signed: SignedInstruction) => () => post(signed).then(then);
+  let signed: SignedInstruction;
+  try {
+    signed = await options.signer(instruction, { signerAddress: order.signerAddress, order });
+  } catch (cause) {
+    // A signer that sent the transaction but could not confirm it throws with its `txHash`.
+    const txHash = (cause as { txHash?: unknown } | null)?.txHash;
+    if (instruction.type !== "EVM_TRANSACTION" || typeof txHash !== "string") throw cause;
+    const sent: SignedInstruction = { type: "evm_tx_hash", value: txHash };
+    throw stepError(step.orderId, txHash, retryWith(sent), cause, "was sent but not confirmed");
+  }
+  if (instruction.type === "EVM_TRANSACTION" ? signed.type !== "evm_tx_hash" : signed.type === "evm_tx_hash") {
+    throw new TypeError(`signer returned ${signed.type} for a ${instruction.type} instruction`);
+  }
+  let posted: Order;
+  try {
+    posted = await post(signed);
+  } catch (cause) {
+    if (signed.type !== "evm_tx_hash") throw cause;
+    throw stepError(step.orderId, signed.value, retryWith(signed), cause, "was mined but the service did not record it");
+  }
+  return then(posted);
+}
+
+function stepError(orderId: string | undefined, txHash: string, retry: () => Promise<Order>, cause: unknown, what: string) {
+  return new CrossChainStepError(`EVM transaction ${txHash} ${what}: post it again, do not cancel or resend`, {
+    ...(orderId !== undefined ? { orderId } : {}),
+    txHash,
+    retry,
+    cause,
+  });
+}
+
+/**
+ * Pick up an order from an EVM chain whose first step was accepted but whose next one was not
+ * recorded (the page closed after `approve`). With `txHash` (a step already sent, from a
+ * `CrossChainStepError`) that hash is posted for the pending step and nothing is sent; the service
+ * takes a late `open` hash on purpose. Without it the deadline guard applies, so past it this
+ * throws `SigningExpiredError` and the order can only be cancelled.
  */
 export async function resumeCrossChain(
   client: CrossChainClient & { getOrder(orderId: string): Promise<Order> },
   orderId: string,
-  options: SubmitAuthoredOptions,
+  options: SubmitAuthoredOptions & { txHash?: string },
 ): Promise<Order> {
   const order = await client.getOrder(orderId);
-  if (order.nextSignature === undefined) throw new UnexpectedResponseError(`order ${orderId} has nothing left to sign`);
+  const next = order.nextSignature;
+  if (next === undefined) throw new UnexpectedResponseError(`order ${orderId} has nothing left to sign`);
   const done = order._embedded?.components?.filter((c) => c.role === "APPROVE" || c.role === "OPEN").length ?? 0;
   if (done === 0) throw new UnexpectedResponseError(`order ${orderId} was never registered: author it again`);
   const envelope = {
@@ -122,7 +172,13 @@ export async function resumeCrossChain(
     destination: order.destination,
     signerAddress: order.signerAddress,
   } as OrderEnvelope;
-  return finishCrossChain(client, order, envelope, options, done);
+  const { txHash, ...rest } = options;
+  if (txHash === undefined) return finishCrossChain(client, order, envelope, rest, done, orderId);
+  if (next.instruction.type !== "EVM_TRANSACTION" || done >= MAX_EVM_STEPS) {
+    throw new UnexpectedResponseError(`order ${orderId} is not waiting for an EVM step`);
+  }
+  const posted = await client.submitComponent(next, { type: "evm_tx_hash", value: txHash });
+  return finishCrossChain(client, posted, envelope, rest, done + 1, orderId);
 }
 
 /** The EVM steps after the first, as the service hands them out. A Bittensor source has none. */
@@ -132,18 +188,22 @@ export async function finishCrossChain(
   envelope: OrderEnvelope,
   options: SubmitAuthoredOptions,
   stepsDone: number,
+  orderId?: string,
 ): Promise<Order> {
-  for (let step = stepsDone; order.nextSignature !== undefined; step++) {
-    const next: NextSignature = order.nextSignature;
-    if (step >= MAX_EVM_STEPS || next.instruction.type !== "EVM_TRANSACTION") {
-      throw new UnexpectedResponseError(
-        `order service asked for cross-chain step ${step + 1} (${next.instruction.type}); expected at most approve then open`,
-      );
-    }
-    options.onComponentSigned?.(order, step);
-    order = await client.submitComponent(next, await sign(options, next.instruction, envelope));
+  const next = order.nextSignature;
+  if (next === undefined) return order;
+  if (stepsDone >= MAX_EVM_STEPS || next.instruction.type !== "EVM_TRANSACTION") {
+    throw new UnexpectedResponseError(
+      `order service asked for cross-chain step ${stepsDone + 1} (${next.instruction.type}); expected at most approve then open`,
+    );
   }
-  return order;
+  options.onComponentSigned?.(order, stepsDone);
+  return signAndPost(
+    options,
+    { instruction: next.instruction, order: envelope, orderId: orderId ?? order.id },
+    (signed) => client.submitComponent(next, signed),
+    (posted) => finishCrossChain(client, posted, envelope, options, stepsDone + 1, orderId ?? posted.id),
+  );
 }
 
 /** Sign and register an authored cross-chain order, then send its remaining EVM steps. */
@@ -153,16 +213,27 @@ export async function submitCrossChain(
   options: SubmitAuthoredOptions,
 ): Promise<Order> {
   const validUntil = authored.quotes?.[0]?.validUntil;
-  const signedInstruction = await sign(options, authored.instruction, authored.order, validUntil);
-  const order = await client.registerOrder({
-    ...(authored.instructionHref !== undefined ? { href: authored.instructionHref } : {}),
-    order: authored.order,
-    signedInstruction,
-    provenanceToken: authored.provenanceToken,
-    idempotencyKey: options.idempotencyKey ?? crypto.randomUUID(),
-    ...(options.sourceSystem !== undefined ? { sourceSystem: options.sourceSystem } : {}),
-  });
+  // One key for the register and any retry of it: a replay returns the order already stored.
+  const idempotencyKey = options.idempotencyKey ?? crypto.randomUUID();
   // A Bittensor source is one signed extrinsic: anything more to sign is unexpected.
   const done = authored.instruction.type === "EVM_TRANSACTION" ? 1 : MAX_EVM_STEPS;
-  return finishCrossChain(client, order, authored.order, options, done);
+  return signAndPost(
+    options,
+    {
+      instruction: authored.instruction,
+      order: authored.order,
+      ...(validUntil !== undefined ? { validUntil } : {}),
+      ...(authored.orderId !== undefined ? { orderId: authored.orderId } : {}),
+    },
+    (signedInstruction) =>
+      client.registerOrder({
+        ...(authored.instructionHref !== undefined ? { href: authored.instructionHref } : {}),
+        order: authored.order,
+        signedInstruction,
+        provenanceToken: authored.provenanceToken,
+        idempotencyKey,
+        ...(options.sourceSystem !== undefined ? { sourceSystem: options.sourceSystem } : {}),
+      }),
+    (order) => finishCrossChain(client, order, authored.order, options, done, authored.orderId ?? order.id),
+  );
 }

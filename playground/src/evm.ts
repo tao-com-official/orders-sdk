@@ -87,9 +87,22 @@ function stepSender(send: (chain: Chain, tx: { to: Hex; data: Hex; value: bigint
     const chain = CHAINS[chainId];
     if (chain === undefined) throw new Error(`Chain ${chainId} is not one the playground knows`);
     const hash = await send(chain, { to: getAddress(to), data: data as Hex, value: BigInt(value) });
-    const receipt = await publicClient(chainId).waitForTransactionReceipt({ hash });
-    if (receipt.status !== "success") throw new Error(`Transaction ${hash} reverted on chain ${chainId}`);
-    return { type: "evm_tx_hash", value: hash };
+    let replaced: string | undefined;
+    let receipt;
+    try {
+      receipt = await publicClient(chainId).waitForTransactionReceipt({
+        hash,
+        timeout: 600_000,
+        // A sped-up transaction is the same call; a cancelled one is a no-op that must not count.
+        onReplaced: (r) => void (replaced = r.reason),
+      });
+    } catch (cause) {
+      // Sent, but unconfirmed: the SDK keeps this hash so it is posted again, never resent.
+      throw Object.assign(new Error(`Transaction ${hash} was sent but not confirmed`, { cause }), { txHash: hash });
+    }
+    if (replaced !== undefined && replaced !== "repriced") throw new Error(`Transaction ${hash} was ${replaced} in the wallet`);
+    if (receipt.status !== "success") throw new Error(`Transaction ${receipt.transactionHash} reverted on chain ${chainId}`);
+    return { type: "evm_tx_hash", value: receipt.transactionHash };
   };
 }
 

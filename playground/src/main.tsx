@@ -305,6 +305,8 @@ function History({ session, evm, refresh }: { session: Session; evm: EvmSession 
   // Orders are listed per wallet token: an EVM wallet owns its cross-chain orders from an EVM chain.
   const [owner, setOwner] = useState<"ss58" | "evm">("ss58");
   const client = owner === "evm" && evm !== undefined ? evm.client : session.client;
+  // Expanded plans were read with the other wallet's token: drop them on a switch.
+  useEffect(() => setLegs({}), [client]); // eslint-disable-line react-hooks/exhaustive-deps
   const [orders, setOrders] = useState<OrderSummary[]>([]);
   const [activity, setActivity] = useState<Transaction[]>([]);
   const [cursor, setCursor] = useState<string>();

@@ -6,6 +6,7 @@ export {
   OrderServiceError,
   OrderServiceNetworkError,
   PreflightError,
+  CrossChainStepError,
   SigningExpiredError,
   UnexpectedResponseError,
 } from "./errors.js";

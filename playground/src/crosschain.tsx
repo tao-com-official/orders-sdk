@@ -4,6 +4,7 @@
 // reads are only the sender's balance before and the receiver's balance before and after.
 
 import {
+  CrossChainStepError,
   createWalletAuth,
   openFillDeadline,
   OrderServiceClient,
@@ -100,9 +101,11 @@ const PRESETS: Preset[] = [
   { name: "3 · Sepolia ETH → Alpha", from: "sep-eth", to: "alpha", amount: "0.001" },
   { name: "4a · Arb Sepolia ETH → TAO", from: "arb-eth", to: "tao", amount: "0.001" },
   { name: "4b · Arb Sepolia USDC → Alpha", from: "arb-usdc", to: "alpha", amount: "1" },
-  { name: "5 · 945 TAO → Sepolia ETH", from: "945-tao", to: "sep-eth", amount: "0.01" },
-  { name: "6 · 945 USDC → Sepolia USDC", from: "945-usdc", to: "sep-usdc", amount: "1" },
-  { name: "7 · 945 wTAO → Arb Sepolia ETH", from: "945-wtao", to: "arb-eth", amount: "0.01" },
+  // From Subtensor EVM with an EVM wallet. The service takes one EVM leg and one Bittensor leg only,
+  // so 945 → Sepolia is not a cross-chain swap; 945 → Bittensor is.
+  { name: "5 · 945 TAO → TAO", from: "945-tao", to: "tao", amount: "0.01" },
+  { name: "6 · 945 USDC → TAO", from: "945-usdc", to: "tao", amount: "1" },
+  { name: "7 · 945 wTAO → Alpha", from: "945-wtao", to: "alpha", amount: "0.01" },
   { name: "8 · TAO (ss58) → Sepolia ETH", from: "tao", to: "sep-eth", amount: "0.01" },
   { name: "9 · TAO (ss58) → Arb Sepolia USDC", from: "tao", to: "arb-usdc", amount: "0.01" },
   { name: "10 · Alpha (ss58) → Sepolia ETH", from: "alpha", to: "sep-eth", amount: "0.01" },
@@ -142,6 +145,8 @@ interface Run {
   after?: string;
   status: string;
   steps: string[];
+  /** An EVM step sent but not recorded by the service: post this hash again, never cancel or resend. */
+  sentHash?: string;
   startedAt: number;
   endedAt?: number;
   error?: string;
@@ -239,6 +244,10 @@ export function CrossChainForm({
   const [busy, setBusy] = useState<string>();
   const [error, setError] = useState<string>();
   const [runs, setRuns] = useState<Run[]>(loadRuns);
+  // The run being placed: its steps belong to place(), so Runs offers no Continue or Cancel for it.
+  const [placing, setPlacing] = useState<string>();
+  // `CrossChainStepError.retry` per run, while this page lives (it can re-post a first step too).
+  const retries = useRef(new Map<string, () => Promise<Order>>());
   const [now, setNow] = useState(Date.now());
 
   useEffect(() => storeRuns(runs), [runs]);
@@ -305,8 +314,14 @@ export function CrossChainForm({
     setSenderBalance({ input, ...(gas !== undefined ? { gas } : {}) });
   };
 
+  // The service quotes one EVM leg against one Bittensor leg only.
+  const assertPair = () => {
+    if ((src.chainId !== undefined) === (dst.chainId !== undefined)) throw new Error("Pick one EVM asset and one Bittensor asset");
+  };
+
   const getQuote = () =>
     act("Quoting", async () => {
+      assertPair();
       const client = evmSession?.client ?? session.client;
       setQuote(await client.getQuote({ signerAddress: fromEvm ? (evmAddress ?? "") : ss58, ...legs() }));
       await checkSender();
@@ -330,6 +345,7 @@ export function CrossChainForm({
 
   const place = () =>
     act("Placing", async () => {
+      assertPair();
       if (fromEvm && evmSession === undefined) throw new Error("Connect the EVM wallet first");
       if (receiver === "") throw new Error("No receiver");
       const client = fromEvm ? evmSession!.client : session.client;
@@ -357,6 +373,7 @@ export function CrossChainForm({
         },
         ...all,
       ]);
+      setPlacing(id);
       try {
         const order = await client.submitAuthored(authored, {
           signer: traced(() => id, signer),
@@ -366,9 +383,11 @@ export function CrossChainForm({
         update(id, (r) => ({ ...r, status: order.status }));
       } catch (e) {
         note(id, `stopped: ${errorText(e)}`);
-        update(id, (r) => ({ ...r, error: errorText(e) }));
+        if (e instanceof CrossChainStepError) retries.current.set(id, e.retry);
+        update(id, (r) => ({ ...r, error: errorText(e), ...(e instanceof CrossChainStepError ? { sentHash: e.txHash } : {}) }));
         throw e;
       } finally {
+        setPlacing(undefined);
         onPlaced();
       }
     });
@@ -476,7 +495,18 @@ export function CrossChainForm({
         </div>
       )}
 
-      <Runs runs={runs} session={session} clientOf={clientOf} now={now} evm={evmSession} setRuns={setRuns} note={note} update={update} />
+      <Runs
+        runs={runs}
+        session={session}
+        clientOf={clientOf}
+        now={now}
+        evm={evmSession}
+        setRuns={setRuns}
+        note={note}
+        update={update}
+        placing={placing}
+        retries={retries.current}
+      />
     </section>
   );
 }
@@ -492,6 +522,8 @@ function Runs(props: {
   setRuns: (change: (runs: Run[]) => Run[]) => void;
   note: (id: string, step: string) => void;
   update: (id: string, change: (r: Run) => Run) => void;
+  placing: string | undefined;
+  retries: Map<string, () => Promise<Order>>;
 }) {
   const { runs, session, clientOf, now, update, note } = props;
   const [orders, setOrders] = useState<Record<string, Order>>({});
@@ -651,7 +683,27 @@ function Runs(props: {
                 </td>
                 <td className="muted">{Math.round(((r.endedAt ?? now) - r.startedAt) / 1000)}s</td>
                 <td onClick={(e) => e.stopPropagation()}>
-                  {r.status === "PENDING_SIGNATURES" && order?.nextSignature !== undefined && left !== undefined && left > 0 && (
+                  {r.sentHash !== undefined && r.id !== props.placing && (
+                    <button
+                      title="The transaction is on chain: give the service its hash. Never cancel or resend it."
+                      onClick={() =>
+                        void act(async () => {
+                          const retry = props.retries.get(r.id);
+                          const client = clientOf(r);
+                          const signer = signerOf(r);
+                          if (retry === undefined && (client === undefined || signer === undefined)) throw new Error("Connect the wallet that owns this order");
+                          const posted = retry !== undefined ? await retry() : await client!.resumeCrossChain(r.id, { signer: signer!, txHash: r.sentHash! });
+                          props.retries.delete(r.id);
+                          note(r.id, `posted ${r.sentHash} → ${posted.status}`);
+                          const { sentHash: _, error: __, ...rest } = r;
+                          update(r.id, () => ({ ...rest, status: posted.status }));
+                        })
+                      }
+                    >
+                      Post sent tx
+                    </button>
+                  )}
+                  {r.status === "PENDING_SIGNATURES" && r.sentHash === undefined && r.id !== props.placing && order?.nextSignature !== undefined && left !== undefined && left > 0 && (
                     <button
                       onClick={() =>
                         void act(async () => {
@@ -666,7 +718,7 @@ function Runs(props: {
                       Continue ({left}s)
                     </button>
                   )}
-                  {r.status === "PENDING_SIGNATURES" && (
+                  {r.status === "PENDING_SIGNATURES" && r.sentHash === undefined && r.id !== props.placing && (
                     <button onClick={() => void act(() => clientOf(r)!.cancelOrder(r.id))}>Cancel</button>
                   )}
                 </td>
