@@ -19,7 +19,7 @@ import {
   type Hex,
   type PublicClient,
 } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { mnemonicToAccount, privateKeyToAccount } from "viem/accounts";
 import { arbitrumSepolia, sepolia } from "viem/chains";
 
 export const subtensorEvmTestnet = defineChain({
@@ -106,10 +106,15 @@ function stepSender(send: (chain: Chain, tx: { to: Hex; data: Hex; value: bigint
   };
 }
 
-/** A private key held in memory only. */
-export function keyWallet(privateKey: string): EvmWallet {
-  const key = (privateKey.trim().startsWith("0x") ? privateKey.trim() : `0x${privateKey.trim()}`) as Hex;
-  const account: Account = privateKeyToAccount(key);
+/**
+ * A private key, or a mnemonic (its first EVM account, m/44'/60'/0'/0/0, so one testnet seed serves
+ * both wallets), held in memory only.
+ */
+export function keyWallet(secret: string): EvmWallet {
+  const text = secret.trim();
+  const account: Account = /\s/.test(text)
+    ? mnemonicToAccount(text.split(/\s+/).join(" "))
+    : privateKeyToAccount((text.startsWith("0x") ? text : `0x${text}`) as Hex);
   return {
     address: account.address,
     label: "private key",

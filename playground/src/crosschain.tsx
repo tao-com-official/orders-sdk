@@ -207,13 +207,13 @@ function EvmConnect({ session, onEvm }: { session: Session; onEvm: (evm: EvmSess
         <label className="field">
           <span>Wallet</span>
           <select value={method} onChange={(e) => setMethod(e.target.value)}>
-            <option value="key">Private key</option>
+            <option value="key">Private key or mnemonic</option>
             <option value="injected">Injected (MetaMask, TAO.com)</option>
           </select>
         </label>
         {method === "key" && (
           <label className="field wide">
-            <span>Private key (memory only, testnet wallets only)</span>
+            <span>Private key or mnemonic (memory only, testnet wallets only)</span>
             <input type="password" value={key} onChange={(e) => setKey(e.target.value)} autoComplete="off" spellCheck={false} />
           </label>
         )}
