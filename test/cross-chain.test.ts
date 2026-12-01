@@ -211,6 +211,22 @@ describe("EVM source", () => {
     expect(signer).toHaveBeenCalledTimes(1);
   });
 
+  it("sends approve while the quote is valid, even inside the open margin", async () => {
+    const soon = new Date(Date.now() + 30_000).toISOString();
+    const { fetch } = fakeFetch(
+      hal(
+        200,
+        { order: intentOrder, instruction: evmTx(APPROVE_DATA), quotes: [{ amount: [], fees: [], validUntil: soon }] },
+        { "x-provenance-token": token("ord-1", "APPROVE") },
+      ),
+      hal(201, order("OPEN")),
+    );
+    const c = client(fetch);
+    const signer = vi.fn<InstructionSigner>(async () => ({ type: "evm_tx_hash", value: TX1 }));
+    await c.submitAuthored(await c.authorOrder(request), { signer });
+    expect(signer).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses approve once the quote is past", async () => {
     const { fetch } = fakeFetch(
       hal(

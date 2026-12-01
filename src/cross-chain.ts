@@ -90,7 +90,10 @@ function assertInTime(instruction: Instruction, validUntil: string | undefined, 
   const fill = openFillDeadline(instruction.payload.data);
   const step = fill !== undefined ? "open" : "approve";
   const deadline = fill ?? (validUntil !== undefined ? new Date(validUntil) : undefined);
-  if (deadline !== undefined && now > deadline.getTime() - marginMs) throw new SigningExpiredError(step, deadline);
+  // The margin is for `open`, which must be mined before the fill deadline. A solver quote lives
+  // about a minute, so `approve` only has to go out before the quote expires.
+  const margin = fill !== undefined ? marginMs : 0;
+  if (deadline !== undefined && now > deadline.getTime() - margin) throw new SigningExpiredError(step, deadline);
 }
 
 /** An EVM step must run on the source leg's chain: never let a wallet send it anywhere else. */

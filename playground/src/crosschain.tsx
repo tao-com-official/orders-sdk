@@ -667,7 +667,8 @@ function Runs(props: {
         <tbody>
           {runs.map((r) => {
             const dst = r.receiver.asset;
-            const delta = r.before !== undefined && r.after !== undefined ? BigInt(r.after) - BigInt(r.before) : undefined;
+            // Only a fill pays out; on any other end the delta is whatever else moved the balance.
+            const delta = r.status === "FILLED" && r.before !== undefined && r.after !== undefined ? BigInt(r.after) - BigInt(r.before) : undefined;
             const deadline = deadlineOf(r.id);
             const left = deadline !== undefined ? Math.round((deadline - 60_000 - now) / 1000) : undefined;
             const order = orders[r.id];
@@ -691,7 +692,7 @@ function Runs(props: {
                 </td>
                 <td>
                   {r.quoted !== undefined ? fromUnits(r.quoted, dst.decimals) : "–"} /{" "}
-                  {delta !== undefined ? fromUnits(delta, dst.decimals) : "…"} {dst.label}
+                  {delta !== undefined ? fromUnits(delta, dst.decimals) : r.endedAt !== undefined ? "–" : "…"} {dst.label}
                 </td>
                 <td className="muted">{Math.round(((r.endedAt ?? now) - r.startedAt) / 1000)}s</td>
                 <td onClick={(e) => e.stopPropagation()}>

@@ -486,8 +486,8 @@ export interface SubmitAuthoredOptions {
   sourceSystem?: string;
   /**
    * Cross-chain from an EVM chain: refuse to send a transaction this close to its deadline
-   * (`open`: the order's fill deadline, read from the calldata; `approve`: the quote's
-   * `validUntil`). Default 60 000 ms. `open` mined after the deadline reverts and still costs gas.
+   * (`open`: the order's fill deadline, read from the calldata). `approve` is only refused
+   * once the quote's `validUntil` has passed (a solver quote lives about a minute). Default 60 000 ms. `open` mined after the deadline reverts and still costs gas.
    */
   deadlineMarginMs?: number;
 }
