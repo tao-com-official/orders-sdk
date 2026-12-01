@@ -150,8 +150,8 @@ function stepError(orderId: string | undefined, txHash: string, retry: () => Pro
 }
 
 /**
- * Pick up an order from an EVM chain whose first step was accepted but whose next one was not
- * recorded (the page closed after `approve`). With `txHash` (a step already sent, from a
+ * Pick up a pending order from an EVM chain: its next step was not recorded (the page closed after
+ * `approve`, or before the first step registered). With `txHash` (a step already sent, from a
  * `CrossChainStepError`) that hash is posted for the pending step and nothing is sent; the service
  * takes a late `open` hash on purpose. Without it the deadline guard applies, so past it this
  * throws `SigningExpiredError` and the order can only be cancelled.
@@ -164,8 +164,9 @@ export async function resumeCrossChain(
   const order = await client.getOrder(orderId);
   const next = order.nextSignature;
   if (next === undefined) throw new UnexpectedResponseError(`order ${orderId} has nothing left to sign`);
+  // `/components` takes the next step with no component, the first one included (an intent whose
+  // register never landed), so a pending order resumes from however many steps it has.
   const done = order._embedded?.components?.filter((c) => c.role === "APPROVE" || c.role === "OPEN").length ?? 0;
-  if (done === 0) throw new UnexpectedResponseError(`order ${orderId} was never registered: author it again`);
   const envelope = {
     type: CROSS_CHAIN_ORDER_TYPE,
     source: order.source,
