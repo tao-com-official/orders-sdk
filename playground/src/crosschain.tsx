@@ -94,13 +94,17 @@ interface Preset {
   amount: string;
 }
 
-/** The matrix agreed for the dev rollout: every direction and both signing models. */
+/**
+ * The matrix agreed for the dev rollout: every direction and both signing models. Amounts are the
+ * smallest the dev solver quoted on 2026-12-01 (its ~$0.7 gas fee eats less; 1 USDC or 0.01 α1 into
+ * Alpha / out of Alpha is refused or fails in the quoter).
+ */
 const PRESETS: Preset[] = [
   { name: "1 · Sepolia ETH → TAO", from: "sep-eth", to: "tao", amount: "0.001" },
   { name: "2 · Sepolia USDC → TAO", from: "sep-usdc", to: "tao", amount: "1" },
   { name: "3 · Sepolia ETH → Alpha", from: "sep-eth", to: "alpha", amount: "0.001" },
   { name: "4a · Arb Sepolia ETH → TAO", from: "arb-eth", to: "tao", amount: "0.001" },
-  { name: "4b · Arb Sepolia USDC → Alpha", from: "arb-usdc", to: "alpha", amount: "1" },
+  { name: "4b · Arb Sepolia USDC → Alpha", from: "arb-usdc", to: "alpha", amount: "10" },
   // EVM ↔ EVM across networks (order-service D1 amendment): Subtensor EVM 945 and back. A swapped
   // source needs a USD reference (TAO sold on 945, a TAO output or a USDC output), so wTAO goes to USDC.
   // 945 ↔ Bittensor is one network (`same_chain`): not a preset.
@@ -111,7 +115,7 @@ const PRESETS: Preset[] = [
   { name: "7c · Sepolia USDC → 945 USDC", from: "sep-usdc", to: "945-usdc", amount: "1" },
   { name: "8 · TAO (ss58) → Sepolia ETH", from: "tao", to: "sep-eth", amount: "0.01" },
   { name: "9 · TAO (ss58) → Arb Sepolia USDC", from: "tao", to: "arb-usdc", amount: "0.01" },
-  { name: "10 · Alpha (ss58) → Sepolia ETH", from: "alpha", to: "sep-eth", amount: "0.01" },
+  { name: "10 · Alpha (ss58) → Sepolia ETH", from: "alpha", to: "sep-eth", amount: "1" },
 ];
 
 // ---- balances --------------------------------------------------------------
