@@ -96,3 +96,41 @@ export class UnexpectedResponseError extends Error {
     this.name = "UnexpectedResponseError";
   }
 }
+
+/**
+ * A cross-chain EVM step was not sent: its deadline is too close (or past). `open` mined after the
+ * order's fill deadline reverts on chain and still costs gas, so the SDK refuses before the wallet
+ * is asked. Nothing was sent; cancel the order (while `PENDING_SIGNATURES`) and quote again.
+ */
+export class SigningExpiredError extends Error {
+  /** The step's deadline. */
+  readonly deadline: Date;
+
+  constructor(step: string, deadline: Date) {
+    super(`${step} not sent: its deadline ${deadline.toISOString()} is too close`);
+    this.name = "SigningExpiredError";
+    this.deadline = deadline;
+  }
+}
+
+/**
+ * A cross-chain EVM transaction was sent but the service has not recorded it: the receipt wait or
+ * the register call failed after the wallet broadcast it. The funds may already be in the settler,
+ * so do not cancel and do not send the step again: post the same hash with `retry()` (same page)
+ * or `resumeCrossChain(orderId, { signer, txHash })` (a later step, after a reload). The service
+ * accepts a late `open` hash on purpose so the order is still tracked.
+ */
+export class CrossChainStepError extends Error {
+  readonly orderId: string | undefined;
+  readonly txHash: string;
+  /** Posts `txHash` for the same step again, then finishes the order. */
+  readonly retry: () => Promise<import("./types.js").Order>;
+
+  constructor(message: string, details: { orderId?: string; txHash: string; retry: () => Promise<import("./types.js").Order>; cause?: unknown }) {
+    super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
+    this.name = "CrossChainStepError";
+    this.orderId = details.orderId;
+    this.txHash = details.txHash;
+    this.retry = details.retry;
+  }
+}

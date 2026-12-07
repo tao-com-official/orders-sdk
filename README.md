@@ -221,9 +221,10 @@ An order's status is the last thing the matcher reported:
 | `ERROR` | The matcher reported an error with the order. See the event's `failureReason`. |
 | `CANCELLED` | You cancelled it while it was `OPEN` (or `PENDING_SIGNATURES`). |
 | `EXPIRED` | A limit order reached its `expiresAt` unfilled. |
-| `PENDING_SIGNATURES` | A limit plan with components still to sign. Not listed by `listOrders`. |
+| `PENDING_SIGNATURES` | A limit plan or cross-chain order with steps still to sign. Not listed by `listOrders`. |
+| `REFUNDED` | Cross-chain: not filled by its deadline; the input was paid back in USDC on the origin chain. |
 
-`FILLED`, `FAILED`, `CANCELLED` and `EXPIRED` are final (`TERMINAL_ORDER_STATUSES`). Poll `getOrder` until the order reaches one of them.
+`FILLED`, `FAILED`, `CANCELLED`, `EXPIRED` and `REFUNDED` are final (`TERMINAL_ORDER_STATUSES`). Poll `getOrder` until the order reaches one of them.
 
 ```ts
 await client.cancelOrder(id);   // while OPEN or PENDING_SIGNATURES; otherwise throws `cancel-not-allowed`
@@ -269,6 +270,38 @@ USD triggers: give `triggerPrice: { value, currency: "USD" }` (USD per alpha × 
 
 The authored order shows what the service resolved: the default expiry and each exit's `targetPrice`. A limit quote carries `rate` and `priceImpact` instead of `amount`, so `getQuote` is for market orders only.
 
+## Cross-chain swaps
+
+A swap between an EVM chain (`urn:eip155:<chainId>:native` or `:<erc20>`) and Bittensor, either way. It uses the same calls as a market order; the service treats any pair with an `eip155` leg as cross-chain. Exact input only (`source.amount`).
+
+```ts
+// EVM chain → Bittensor: an EVM wallet signs in with SIWE and sends each step itself.
+const auth = createWalletAuth({ authBaseUrl, address: evmAddress, walletType: "ETH", sign: signSiwe });
+const order = await client.placeMarketOrder({
+  signerAddress: evmAddress,
+  source: { currency: `urn:eip155:11155111:${usdc}`, amount: 1_000_000n },   // 1 USDC (6 decimals)
+  destination: { currency: "urn:bittensor:testnet:native", account: coldkey },   // alpha: also `address: hotkey`
+  signer: sendEvmStep,   // send the tx, wait for a successful receipt, return { type: "evm_tx_hash", value: hash }
+});
+
+// Bittensor → EVM chain: one signed extrinsic (batchAll of evm.call), as for a market order.
+await client.placeMarketOrder({
+  signerAddress: coldkey,
+  source: { currency: "urn:bittensor:testnet:native", amount: 10_000_000n },
+  destination: { currency: "urn:eip155:11155111:native", address: evmReceiver },
+  signer: signInstruction,
+});
+```
+
+- `signSiwe` gets the challenge bytes: the UTF-8 text of a SIWE message the service built. `personal_sign` the text.
+- From an EVM chain an ERC-20 takes two steps, `approve` then `open`; a native coin takes `open` only. Each is an `EVM_TRANSACTION` instruction (`{ chainId, to, data, value }`). Throw from the signer if a step reverts.
+- **Authoring is not a dry run here:** the service holds the order as `PENDING_SIGNATURES` (from Bittensor, also the account's nonce). `authored.orderId` is its id: cancel it if you never sign. `getQuote` uses `POST /orders/v2/quote` for these pairs and opens nothing; its result carries `validUntil`.
+- **Deadlines:** `open` mined after the order's fill deadline (about 5 minutes after authoring) reverts and still costs gas. The SDK reads the deadline from the `open` calldata and throws `SigningExpiredError` without sending once it is closer than `deadlineMarginMs` (default 60 s); `approve` is refused past the quote's `validUntil`. The check runs before the wallet prompt: a confirmation slower than the margin can still land `open` late, so keep the margin above your wallet's usual confirmation time. A Bittensor source must be signed within 60 s of authoring (the service answers 409 `signing-expired`).
+- `resumeCrossChain(orderId, { signer })` sends the step left after a page was closed mid-way, under the same deadline guard.
+- **A sent transaction is never resent.** If the wallet broadcast a step but the receipt wait or the register call failed, the SDK throws `CrossChainStepError` with its `txHash`: do not cancel; call `error.retry()` (or `resumeCrossChain(orderId, { signer, txHash })` after a reload) to post that hash. The signer should return the mined hash (a sped-up replacement's), reject a cancelled one, and throw an error with `txHash` when it sent but could not confirm.
+- Pairs: an EVM leg against a leg on another network, so Bittensor ↔ another EVM chain, or EVM ↔ EVM across networks (Ethereum ↔ Subtensor EVM 964, Sepolia ↔ 945). The receiver of an EVM destination goes in `destination.address`. Bittensor and its own Subtensor EVM are one network: the service answers those pairs `422 same_chain`.
+- Statuses: `OPEN` → `SUBMITTED` → `FILLED` or `REFUNDED`; `FAILED` with the event's `failureReason` (`tx_not_found`, `tx_mismatch`, `evm_call_failed`). Cancel only while `PENDING_SIGNATURES`. List them with `listOrders({ orderCategory: "CROSS_CHAIN" })`, with the token of the wallet that signed.
+
 ## Activity
 
 `listTransactions` returns the account's activity: its order-service orders and its other on-chain transactions (transfers, stakes made elsewhere), newest first. The account must be the token's wallet.
@@ -282,7 +315,7 @@ A row from this service links to its order (`_links.order`). Rows appear once th
 
 ## Playground
 
-`playground/` is a local web app that drives this SDK from source against dev or production: connect a seed phrase (kept in memory only) or any Polkadot extension, place market and limit orders, and watch the order history update. See [playground/README.md](playground/README.md).
+`playground/` is a local web app that drives this SDK from source against dev or production: connect a seed phrase (kept in memory only) or any Polkadot extension, place market, limit and cross-chain orders (with an EVM wallet next to it), and watch the order history update. See [playground/README.md](playground/README.md).
 
 ## Errors
 
