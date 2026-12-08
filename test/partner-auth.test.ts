@@ -109,6 +109,8 @@ describe("createApiKeyAuth", () => {
     scope.document = {};
     try {
       expect(() => createApiKeyAuth({ apiKey: KEY, apiSecret: "s" })).toThrow("server only");
+      // The message must not steer people to hand the partner token to the browser.
+      expect(() => createApiKeyAuth({ apiKey: KEY, apiSecret: "s" })).toThrow("make the order-service calls there");
     } finally {
       delete scope.window;
       delete scope.document;

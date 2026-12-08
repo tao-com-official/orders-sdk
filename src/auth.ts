@@ -173,7 +173,8 @@ export function createApiKeyAuth(options: ApiKeyAuthOptions): TokenAuth {
   if (isBrowser()) {
     throw new RangeError(
       "createApiKeyAuth runs on a server only: in a browser the API secret is visible to your users. " +
-        "Get the token from your own backend and pass it to the client as `auth`.",
+        "Keep the key and its token on your backend: make the order-service calls there and send the browser " +
+        "only the instruction its wallet signs, or use the wallet's own token (createWalletAuth).",
     );
   }
   assertSecureOrigin(options.authBaseUrl ?? DEFAULT_AUTH_BASE_URL);
