@@ -37,6 +37,16 @@ describe("createApiKeyAuth", () => {
     expect(s.calls).toEqual([{ path: "/auth", body: { type: "API_KEY", username: KEY, password: "secret" } }]);
   });
 
+  it("refuses redirects on login and refresh, so the secret and refresh token can't be re-sent elsewhere", async () => {
+    let t = 0;
+    const s = server([loggedIn("first.jwt", 60), () => json(200, { access_token: "second.jwt", expires_in: 1800 })]);
+    const auth = createApiKeyAuth({ authBaseUrl: BASE, apiKey: KEY, apiSecret: "secret", fetch: s.fetch, now: () => t });
+    await auth.getToken();
+    t = 60_000;
+    expect(await auth.getToken()).toBe("second.jwt");
+    expect(vi.mocked(s.fetch).mock.calls.map(([, init]) => init?.redirect)).toEqual(["error", "error"]);
+  });
+
   it("refreshes with the key ID as the username, then logs in again when the refresh is refused", async () => {
     let t = 0;
     const s = server([loggedIn("a", 60), () => json(401, "Unauthorized"), loggedIn("b")]);

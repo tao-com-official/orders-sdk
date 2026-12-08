@@ -107,8 +107,11 @@ remaining steps. Listing, cancelling and deleting a wallet's orders need that wa
 
 Orders registered before you set a partner ID in the dashboard aren't attributed.
 
-`createApiKeyAuth` runs on a server only: in a browser the API secret would be visible to your users, so it refuses to
-start there. A browser app gets the token from its own backend and passes it as `auth: () => fetchTokenFromYourServer()`.
+`createApiKeyAuth` runs on a server only: in a browser page or worker, or a React Native app, the API secret would be
+visible to your users, so it refuses to start there. Don't hand the key's access token to a browser either: it can
+author and register orders for any wallet, and read every order the key registered. Make the order-service calls from
+your backend and send the browser only the instruction its wallet has to sign, or have the browser use the wallet's own
+token (`createWalletAuth`).
 The secret is sent only over HTTPS (plain HTTP only to `localhost`).
 
 ## Signing

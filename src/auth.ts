@@ -243,6 +243,8 @@ function createSessionAuth(options: SessionAuthCore): TokenAuth {
         method: "POST",
         headers: { accept: "application/json", "content-type": "application/json" },
         body: JSON.stringify(body),
+        // The service never redirects: following one would re-send the secret or refresh token past the origin check.
+        redirect: "error",
       });
     } catch (cause) {
       throw new AuthenticationError("NETWORK_ERROR", `POST ${path} failed`, { cause });
@@ -312,7 +314,7 @@ function createSessionAuth(options: SessionAuthCore): TokenAuth {
         session = await refresh(current);
         return session.accessToken;
       } catch (error) {
-        // An expired or revoked refresh token: sign a new challenge. Anything else is a real failure.
+        // An expired or revoked refresh token: log in again. Anything else is a real failure.
         if (!(error instanceof AuthenticationError && error.code === "UNAUTHORIZED")) throw error;
         session = undefined;
       }
