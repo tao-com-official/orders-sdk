@@ -89,6 +89,54 @@ describe("createApiKeyAuth", () => {
     expect(JSON.stringify(error)).not.toContain("live.jwt");
   });
 
+  it("drops the fetch error and any reply that echoes the secret or refresh token", async () => {
+    const secret = "never-in-an-error-0123456789";
+    const echoes = [
+      () => Promise.reject(new TypeError(`fetch failed: ${secret}`)),
+      async () => json(401, { message: `bad password ${secret}` }),
+      async () => json(500, `upstream said ${secret}`),
+    ];
+    for (const reply of echoes) {
+      const fetch = vi.fn(reply) as unknown as typeof globalThis.fetch;
+      const auth = createApiKeyAuth({ authBaseUrl: BASE, apiKey: KEY, apiSecret: secret, fetch });
+      const error = (await auth.getToken().catch((e: unknown) => e)) as AuthenticationError;
+      expect(error).toBeInstanceOf(AuthenticationError);
+      expect(error.cause).toBeUndefined();
+      expect(error.body).toBeUndefined();
+      for (const text of [error.message, JSON.stringify(error), String(error.stack)]) expect(text).not.toContain(secret);
+    }
+
+    let t = 0;
+    const s = server([loggedIn("first.jwt", 60), () => json(400, { echoed: { refresh_token: "refresh-1" } })]);
+    const auth = createApiKeyAuth({ authBaseUrl: BASE, apiKey: KEY, apiSecret: "secret", fetch: s.fetch, now: () => t });
+    await auth.getToken();
+    t = 60_000;
+    const error = (await auth.getToken().catch((e: unknown) => e)) as AuthenticationError;
+    expect(s.calls[1]!.body.type).toBe("REFRESH_TOKEN");
+    expect(error).toMatchObject({ code: "HTTP_ERROR", status: 400, body: undefined });
+    expect(JSON.stringify(error)).not.toContain("refresh-1");
+  });
+
+  it.each([
+    ["an empty access_token", { access_token: "", refresh_token: "r", expires_in: 1800 }],
+    ["an empty refresh_token", { access_token: "a", refresh_token: "", expires_in: 1800 }],
+    ["a null body", null],
+    ["a string body", "ok"],
+  ])("refuses a 200 login with %s as PROTOCOL", async (_case, reply) => {
+    const s = server([() => json(200, reply === "ok" ? '"ok"' : reply)]);
+    const auth = createApiKeyAuth({ authBaseUrl: BASE, apiKey: KEY, apiSecret: "secret", fetch: s.fetch });
+    await expect(auth.getToken()).rejects.toMatchObject({ name: "AuthenticationError", code: "PROTOCOL" });
+  });
+
+  it("refuses a refresh that returns an empty access_token", async () => {
+    let t = 0;
+    const s = server([loggedIn("first.jwt", 60), () => json(200, { access_token: "", expires_in: 1800 })]);
+    const auth = createApiKeyAuth({ authBaseUrl: BASE, apiKey: KEY, apiSecret: "secret", fetch: s.fetch, now: () => t });
+    await auth.getToken();
+    t = 60_000;
+    await expect(auth.getToken()).rejects.toMatchObject({ code: "PROTOCOL" });
+  });
+
   it("requires a key and a secret", () => {
     expect(() => createApiKeyAuth({ apiKey: KEY, apiSecret: "" })).toThrow(RangeError);
     expect(() => createApiKeyAuth({ apiKey: "", apiSecret: "secret" })).toThrow(RangeError);

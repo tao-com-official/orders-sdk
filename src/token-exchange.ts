@@ -1,5 +1,5 @@
 import { AuthenticationError } from "./errors.js";
-import { DEFAULT_AUTH_BASE_URL, trimTrailingSlashes, type FetchLike } from "./http.js";
+import { DEFAULT_AUTH_BASE_URL, echoesSecret, trimTrailingSlashes, type FetchLike } from "./http.js";
 
 export const TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange";
 export const ACCESS_TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
@@ -73,8 +73,9 @@ export async function exchangeToken(options: TokenExchangeOptions): Promise<Dele
       // The service never redirects: following one would re-send the wallet token elsewhere.
       redirect: "error",
     });
-  } catch (cause) {
-    throw new AuthenticationError("NETWORK_ERROR", "POST /auth/tokens failed", { cause });
+  } catch {
+    // No `cause`: a fetch wrapper or proxy can echo the request, which carries the wallet token.
+    throw new AuthenticationError("NETWORK_ERROR", "POST /auth/tokens failed");
   }
 
   const text = await response.text().catch(() => "");
@@ -84,6 +85,8 @@ export async function exchangeToken(options: TokenExchangeOptions): Promise<Dele
   } catch {
     // keep the raw text
   }
+  // A reply that repeats the wallet or actor token is dropped from errors, as if the service had sent nothing.
+  if (echoesSecret(text, [options.subjectToken, options.actorToken])) body = "";
   const fields = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
   const oauthError = typeof fields.error === "string" ? fields.error : undefined;
   const description = typeof fields.error_description === "string" ? fields.error_description : undefined;

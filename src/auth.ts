@@ -1,5 +1,5 @@
 import { AuthenticationError } from "./errors.js";
-import { DEFAULT_AUTH_BASE_URL, trimTrailingSlashes, type FetchLike } from "./http.js";
+import { DEFAULT_AUTH_BASE_URL, echoesSecret, trimTrailingSlashes, type FetchLike } from "./http.js";
 import { exchangeToken } from "./token-exchange.js";
 
 /**
@@ -214,6 +214,13 @@ function assertSecureOrigin(authBaseUrl: string): void {
 }
 
 /** A malformed reply may still hold live tokens: errors keep only which fields it had. */
+/** The secret values in an auth request body: the API secret and the refresh token. */
+function secretsOf(body: unknown): string[] {
+  if (body === null || typeof body !== "object") return [];
+  const fields = body as Record<string, unknown>;
+  return [fields.password, fields.refresh_token].filter((v): v is string => typeof v === "string");
+}
+
 function redacted(reply: unknown): unknown {
   return reply !== null && typeof reply === "object" ? { fields: Object.keys(reply) } : typeof reply;
 }
@@ -247,8 +254,9 @@ function createSessionAuth(options: SessionAuthCore): TokenAuth {
         // The service never redirects: following one would re-send the secret or refresh token past the origin check.
         redirect: "error",
       });
-    } catch (cause) {
-      throw new AuthenticationError("NETWORK_ERROR", `POST ${path} failed`, { cause });
+    } catch {
+      // No `cause`: a fetch wrapper or proxy can echo the request, which may carry the API secret or a refresh token.
+      throw new AuthenticationError("NETWORK_ERROR", `POST ${path} failed`);
     }
     const text = await response.text().catch(() => "");
     let parsed: unknown = text;
@@ -258,20 +266,29 @@ function createSessionAuth(options: SessionAuthCore): TokenAuth {
       // keep the raw text
     }
     if (expected.includes(response.status)) return parsed;
+    // The reply is kept for diagnosis unless it repeats a secret this request sent.
+    const replyBody = echoesSecret(text, secretsOf(body)) ? undefined : parsed;
     if (response.status === 401) {
       throw new AuthenticationError("UNAUTHORIZED", `authentication failed (HTTP 401)`, {
         status: 401,
-        body: parsed,
+        body: replyBody,
       });
     }
     throw new AuthenticationError("HTTP_ERROR", `HTTP ${response.status}`, {
       status: response.status,
-      body: parsed,
+      body: replyBody,
     });
   }
 
   function sessionFrom(tokens: TokenResponse): Session {
-    if (typeof tokens.access_token !== "string" || typeof tokens.refresh_token !== "string" || typeof tokens.expires_in !== "number") {
+    // `tokens` is whatever the service sent: it can be null, a string, or carry an empty token.
+    if (
+      typeof tokens?.access_token !== "string" ||
+      tokens.access_token === "" ||
+      typeof tokens.refresh_token !== "string" ||
+      tokens.refresh_token === "" ||
+      typeof tokens.expires_in !== "number"
+    ) {
       throw new AuthenticationError("PROTOCOL", "malformed token response", { body: redacted(tokens) });
     }
     const t = now();
@@ -293,7 +310,7 @@ function createSessionAuth(options: SessionAuthCore): TokenAuth {
       { type: "REFRESH_TOKEN", username: options.username, refresh_token: current.refreshToken },
       [200],
     )) as { access_token?: string; expires_in?: number };
-    if (typeof refreshed?.access_token !== "string" || typeof refreshed.expires_in !== "number") {
+    if (typeof refreshed?.access_token !== "string" || refreshed.access_token === "" || typeof refreshed.expires_in !== "number") {
       throw new AuthenticationError("PROTOCOL", "malformed refresh response", { body: redacted(refreshed) });
     }
     // No new refresh token is issued: keep the original and its issue time.

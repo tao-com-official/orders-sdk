@@ -83,6 +83,20 @@ describe("exchangeToken", () => {
     await expect(exchangeToken({ ...base, fetch })).rejects.toMatchObject({ code: "PROTOCOL" });
   });
 
+  it("keeps the wallet token out of the error when the fetch fails or the reply echoes it", async () => {
+    const replies = [
+      () => Promise.reject(new TypeError("fetch failed: subject_token=wallet.jwt")),
+      async () => ok({ error: "invalid_request", error_description: "bad subject_token wallet.jwt" }, 400),
+    ];
+    for (const reply of replies) {
+      const fetch = vi.fn(reply) as unknown as typeof globalThis.fetch;
+      const error = (await exchangeToken({ ...base, fetch }).catch((e: unknown) => e)) as AuthenticationError;
+      expect(error).toBeInstanceOf(AuthenticationError);
+      expect(error.cause).toBeUndefined();
+      for (const text of [error.message, JSON.stringify(error), String(error.stack)]) expect(text).not.toContain("wallet.jwt");
+    }
+  });
+
   it("rejects a malformed success body, and wraps network failures", async () => {
     await expect(exchangeToken({ ...base, fetch: fakeFetch(ok({ access_token: "x" })).fetch })).rejects.toMatchObject({ code: "PROTOCOL" });
     const offline = vi.fn(async () => {
