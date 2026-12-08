@@ -70,6 +70,8 @@ export async function exchangeToken(options: TokenExchangeOptions): Promise<Dele
       // A string body with an explicit type, as the service accepts only form data (optionally utf-8).
       headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" },
       body: form.toString(),
+      // The service never redirects: following one would re-send the wallet token elsewhere.
+      redirect: "error",
     });
   } catch (cause) {
     throw new AuthenticationError("NETWORK_ERROR", "POST /auth/tokens failed", { cause });
