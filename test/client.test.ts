@@ -744,6 +744,23 @@ describe("transport failures", () => {
     await expect(client.getOrder("x")).rejects.toBeInstanceOf(OrderServiceNetworkError);
   });
 
+  it("keeps the bearer token out of the error when the fetch fails or the reply echoes it", async () => {
+    const token = "partner-token-0123456789";
+    const replies = [
+      () => Promise.reject(new TypeError(`fetch failed: Bearer ${token}`)),
+      async () => new Response(`<html>echo: Bearer ${token}</html>`, { status: 502 }),
+      async () => problem(400, "bad-request", `you sent Bearer ${token}`),
+    ];
+    for (const reply of replies) {
+      const fetch = vi.fn(reply) as unknown as typeof globalThis.fetch;
+      const client = new OrderServiceClient({ baseUrl: BASE, auth: token, fetch });
+      const error = (await client.getOrder("x").catch((e: unknown) => e)) as Error;
+      expect(error).toBeInstanceOf(OrderServiceNetworkError);
+      expect(error.cause).toBeUndefined();
+      for (const text of [error.message, JSON.stringify(error), String(error.stack)]) expect(text).not.toContain(token);
+    }
+  });
+
   it("surfaces the gateway's status and www-authenticate reason on a non-problem 401", async () => {
     const { fetch } = fakeFetch(
       new Response(JSON.stringify({ message: "Unauthorized" }), {

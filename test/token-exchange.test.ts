@@ -26,6 +26,7 @@ describe("exchangeToken", () => {
     expect(token).toEqual({ accessToken: "delegate.jwt", tokenType: "Bearer", expiresIn: 1800 });
     expect(calls[0]?.url).toBe(`${BASE}/auth/tokens`);
     expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.redirect).toBe("error"); // the wallet token is never re-sent to a redirect target
     expect((calls[0]?.init.headers as Record<string, string>)["content-type"]).toBe("application/x-www-form-urlencoded");
     const sent = new URLSearchParams(String(calls[0]?.init.body));
     expect(Object.fromEntries(sent)).toEqual({
@@ -80,6 +81,20 @@ describe("exchangeToken", () => {
   it("treats a 200 with an error body (the service's Cognito-failure path) as a protocol error", async () => {
     const { fetch } = fakeFetch(ok({ error: "403", error_description: "invalid_request" }));
     await expect(exchangeToken({ ...base, fetch })).rejects.toMatchObject({ code: "PROTOCOL" });
+  });
+
+  it("keeps the wallet token out of the error when the fetch fails or the reply echoes it", async () => {
+    const replies = [
+      () => Promise.reject(new TypeError("fetch failed: subject_token=wallet.jwt")),
+      async () => ok({ error: "invalid_request", error_description: "bad subject_token wallet.jwt" }, 400),
+    ];
+    for (const reply of replies) {
+      const fetch = vi.fn(reply) as unknown as typeof globalThis.fetch;
+      const error = (await exchangeToken({ ...base, fetch }).catch((e: unknown) => e)) as AuthenticationError;
+      expect(error).toBeInstanceOf(AuthenticationError);
+      expect(error.cause).toBeUndefined();
+      for (const text of [error.message, JSON.stringify(error), String(error.stack)]) expect(text).not.toContain("wallet.jwt");
+    }
   });
 
   it("rejects a malformed success body, and wraps network failures", async () => {

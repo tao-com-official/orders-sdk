@@ -15,6 +15,16 @@ export function trimTrailingSlashes(url: string): string {
   return url.slice(0, end);
 }
 
+/**
+ * Whether `value` repeats any of `secrets`. Reply text that does is dropped from errors: a fetch wrapper or proxy can
+ * echo the request, and the request carries a secret, a refresh token or a bearer token.
+ */
+export function echoesSecret(value: unknown, secrets: readonly string[]): boolean {
+  if (value === undefined || secrets.length === 0) return false;
+  const text = typeof value === "string" ? value : JSON.stringify(value) ?? "";
+  return secrets.some((secret) => secret !== "" && text.includes(secret));
+}
+
 export interface HttpOptions {
   baseUrl: string;
   auth?: AuthSource | undefined;
@@ -59,10 +69,12 @@ export class Http {
     const headers: Record<string, string> = { accept: "application/hal+json, application/problem+json" };
     // Content-Type only with a body: the service rejects an empty JSON body.
     if (input.body !== undefined) headers["content-type"] = "application/json";
+    let token: string | undefined;
     if (input.authenticated) {
-      const token = await this.token();
+      token = await this.token();
       headers.authorization = `Bearer ${token}`;
     }
+    const secrets = token !== undefined ? [token] : [];
     Object.assign(headers, input.headers);
 
     let response: Response;
@@ -74,7 +86,8 @@ export class Http {
         signal: AbortSignal.timeout(this.options.timeoutMs),
       });
     } catch (cause) {
-      throw new OrderServiceNetworkError(`${input.method} ${input.path} failed`, { cause });
+      // No `cause` when a token was sent: a fetch wrapper or proxy can echo the request, header included.
+      throw new OrderServiceNetworkError(`${input.method} ${input.path} failed`, token === undefined ? { cause } : {});
     }
 
     const text = await response.text();
@@ -86,10 +99,11 @@ export class Http {
     }
 
     if (!response.ok) {
-      if (isProblem(parsed)) throw new OrderServiceError(parsed);
+      const echoed = echoesSecret(text, secrets);
+      if (isProblem(parsed) && !echoed) throw new OrderServiceError(parsed);
       // Not the service's problem+json: usually the API gateway (e.g. a JWT authorizer 401).
       const reason = response.headers.get("www-authenticate");
-      const detail = typeof parsed === "string" ? parsed : JSON.stringify(parsed ?? "");
+      const detail = echoed ? "" : typeof parsed === "string" ? parsed : JSON.stringify(parsed ?? "");
       throw new OrderServiceNetworkError(
         `${input.method} ${input.path} returned HTTP ${response.status} without a problem body` +
           (reason !== null ? ` (www-authenticate: ${reason})` : "") +
