@@ -22,6 +22,7 @@
     "vite": "^6.3.5"
   },
   "overrides": {
-    "deepmerge-ts": "^8.0.2"
+    "deepmerge-ts": "^8.0.2",
+    "ws": "8.23.0"
   }
 }
