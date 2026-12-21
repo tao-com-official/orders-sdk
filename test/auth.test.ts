@@ -4,9 +4,12 @@ import { AuthenticationError, createWalletAuth, DEFAULT_AUTH_BASE_URL } from "..
 
 const BASE = "https://auth.test";
 const ADDRESS = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY";
-// A real server nonce: base64url, padded, with bytes that differ between base64 and base64url.
-const NONCE_BYTES = new TextEncoder().encode("<Bytes>Sign in to TAO.com. Nonce: t-VeGq?>~</Bytes>");
-const NONCE = btoa(String.fromCharCode(...NONCE_BYTES)).replace(/\+/g, "-").replace(/\//g, "_");
+const toNonce = (message: string) =>
+  btoa(String.fromCharCode(...new TextEncoder().encode(message))).replace(/\+/g, "-").replace(/\//g, "_");
+// As the server issues it: the wrapped message with 43 base64url characters, base64url-encoded with padding.
+const SIGN_IN_MESSAGE = "<Bytes>Sign in to TAO.com. Nonce: q0Zb3v_7Yk-1TnXc5RwEo9LsHd2JfGuA8iMpVxBtC4e</Bytes>";
+const NONCE_BYTES = new TextEncoder().encode(SIGN_IN_MESSAGE);
+const NONCE = toNonce(SIGN_IN_MESSAGE);
 
 const MIN = 60_000;
 const DAY = 24 * 60 * MIN;
@@ -111,6 +114,20 @@ describe("login", () => {
     await expect(make([() => json(200, { access_token: "x" })]).auth.getToken()).rejects.toMatchObject({ code: "HTTP_ERROR", status: 200 });
     await expect(make([() => json(401, { nonce: NONCE })]).auth.getToken()).rejects.toMatchObject({ code: "PROTOCOL" });
     await expect(make([challenge(), () => json(200, { access_token: "x" })]).auth.getToken()).rejects.toMatchObject({ code: "PROTOCOL" });
+  });
+
+  it.each([
+    ["a 32-byte hash", "Z".repeat(32)],
+    ["another wrapped text", "<Bytes>cancel-order:1:5Gr</Bytes>"],
+    ["the message without its wrapper", SIGN_IN_MESSAGE.slice(7, -8)],
+    ["text after the message", `${SIGN_IN_MESSAGE}\n`],
+    ["an oversized nonce", `<Bytes>Sign in to TAO.com. Nonce: ${"a".repeat(300)}</Bytes>`],
+  ])("refuses a challenge that is %s and never calls the signer", async (_label, message) => {
+    const sign = vi.fn(() => "0x01");
+    const { auth, calls } = make([() => json(401, { token_uri: "/auth/challenge", nonce: toNonce(message), session: "s" })], { sign });
+    await expect(auth.getToken()).rejects.toMatchObject({ code: "PROTOCOL" });
+    expect(sign).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
   });
 
   it("wraps network failures", async () => {

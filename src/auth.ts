@@ -5,7 +5,8 @@ import { exchangeToken } from "./token-exchange.js";
 /**
  * Signs the exact challenge bytes with the wallet key and returns the signature as hex.
  * The service accepts sr25519 or ed25519. Sign the bytes verbatim: the server already wrapped
- * them as `<Bytes>…</Bytes>`, so do not wrap, hash or re-encode them.
+ * them as `<Bytes>…</Bytes>`, so do not wrap, hash or re-encode them. The SDK checks that they are
+ * the TAO.com sign-in message first, and never calls the signer with anything else.
  */
 export type ChallengeSigner = (message: Uint8Array) => Promise<string> | string;
 
@@ -91,6 +92,19 @@ interface TokenResponse {
   expires_in: number;
 }
 
+// The wallet sign-in message the authentication service issues, `<Bytes>` wrapper included.
+const SIGN_IN_MESSAGE = /^<Bytes>Sign in to TAO\.com\. Nonce: [\w-]+<\/Bytes>$/;
+const MAX_SIGN_IN_MESSAGE_BYTES = 256;
+
+/** The bytes to sign. Anything but the sign-in message is refused: the wallet key also signs transactions and orders. */
+function signInMessage(nonce: string): Uint8Array {
+  const message = base64UrlToBytes(nonce);
+  if (message.length > MAX_SIGN_IN_MESSAGE_BYTES || !SIGN_IN_MESSAGE.test(String.fromCharCode(...message))) {
+    throw new AuthenticationError("PROTOCOL", "the login challenge is not a TAO.com sign-in message");
+  }
+  return message;
+}
+
 function base64UrlToBytes(text: string): Uint8Array {
   const base64 = text.replace(/-/g, "+").replace(/_/g, "/");
   const binary = atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
@@ -129,7 +143,7 @@ export function createWalletAuth(options: WalletAuthOptions): TokenAuth {
         if (!challenge?.token_uri || !challenge.nonce || !challenge.session) {
           throw new AuthenticationError("PROTOCOL", "malformed challenge response", { body: challenge });
         }
-        const signature = await options.sign(base64UrlToBytes(challenge.nonce));
+        const signature = await options.sign(signInMessage(challenge.nonce));
         const answer = signature.startsWith("0x") ? signature : `0x${signature}`;
         try {
           const tokens = await post(
