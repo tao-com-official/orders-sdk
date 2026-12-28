@@ -258,8 +258,12 @@ An order's status is the last thing the matcher reported:
 | `CANCELLED` | You cancelled it while it was `OPEN` (or `PENDING_SIGNATURES`). |
 | `EXPIRED` | A limit order reached its `expiresAt` unfilled. |
 | `PENDING_SIGNATURES` | A limit plan with components still to sign. Not listed by `listOrders`. |
+| `ACTIVE` | A lending position the chain opened. Not final: it stays `ACTIVE` until it ends. |
+| `CLOSED` | A lending position you closed. |
+| `DEFAULTED` | The chain closed a lending position because its collateral no longer covered it. |
+| `SETTLED` | The chain settled a lending position when its subnet dissolved. |
 
-`FILLED`, `FAILED`, `CANCELLED` and `EXPIRED` are final (`TERMINAL_ORDER_STATUSES`). Poll `getOrder` until the order reaches one of them.
+`FILLED`, `FAILED`, `CANCELLED`, `EXPIRED`, `CLOSED`, `DEFAULTED` and `SETTLED` are final (`TERMINAL_ORDER_STATUSES`). Poll `getOrder` until the order reaches one of them. A lending order is `ACTIVE` once it is open: to wait only for the open, stop at `ACTIVE` too.
 
 ```ts
 await client.cancelOrder(id);   // while OPEN or PENDING_SIGNATURES; otherwise throws `cancel-not-allowed`
@@ -268,7 +272,15 @@ let page = await client.listOrders({ status: "FILLED", limit: 20 });   // your o
 while (page.nextCursor) page = await client.listOrders({ cursor: page.nextCursor });
 ```
 
-`listOrders` also filters by `orderType` and `orderCategory` and returns `{ orders, nextCursor, prevCursor }`. It can filter by `OPEN`, `SUBMITTED`, `FILLED`, `FAILED`, `CANCELLED` and `EXPIRED`. It lists market orders unless you pass `orderCategory: "BITTENSOR_LIMIT"`.
+`listOrders` also filters by `orderType` and `orderCategory` and returns `{ orders, nextCursor, prevCursor }`. It can filter by `OPEN`, `SUBMITTED`, `FILLED`, `FAILED`, `CANCELLED`, `EXPIRED`, `ACTIVE`, `CLOSED`, `DEFAULTED` and `SETTLED`. It lists market orders unless you pass `orderCategory: "BITTENSOR_LIMIT"` (limit orders and plans) or `"BITTENSOR_LENDING"` (lending positions, `short` and `buy_long`).
+
+A lending order the owner may close now carries `_links.close`. Closing is author, then sign:
+
+```ts
+const close = await client.closeOrder(id, { limitPrice: 0.05 });   // the buy-back's slippage; absent, the open's
+// close.quote: alphaBoughtBack, cost, maxTaoIn, interest, refund, limitPrice, fees
+const order = await client.submitComponent(close, await sign(close.instruction));
+```
 
 ## Limit orders
 

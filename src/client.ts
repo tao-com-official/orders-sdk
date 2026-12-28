@@ -6,6 +6,8 @@ import type {
   AuthoredQuote,
   AuthorLimitOrderRequest,
   AuthorOrderRequest,
+  CloseIntent,
+  CloseQuote,
   LimitInput,
   ListTransactionsParams,
   NextSignature,
@@ -369,6 +371,28 @@ export class OrderServiceClient {
       body: {},
     });
     return withId(body);
+  }
+
+  /**
+   * Author the close of a lending order the owner may close now (`_links.close`). Writes nothing:
+   * sign `instruction` and pass the result to `submitComponent`. `limitPrice` is the buy-back's
+   * slippage, a fraction; absent, the open's. Otherwise throws `close-not-allowed`.
+   */
+  async closeOrder(orderId: string, options: { limitPrice?: number } = {}): Promise<CloseIntent> {
+    const response = await this.http.request<OrderBody & { quote?: CloseQuote }>({
+      method: "POST",
+      path: `${BASE}/orders/${encodeURIComponent(orderId)}/close`,
+      authenticated: true,
+      body: options.limitPrice !== undefined ? { limitPrice: options.limitPrice } : {},
+    });
+    const next = nextSignatureOf(response);
+    const quote = response.body.quote;
+    if (next === undefined || quote === undefined) {
+      throw new UnexpectedResponseError(
+        "order service answered the close without its instruction, link, quote or X-Provenance-Token",
+      );
+    }
+    return { ...next, quote };
   }
 
   /** The caller's orders, newest page first as the service orders them. Market orders by default. */

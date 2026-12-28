@@ -7,6 +7,7 @@ import {
   OrderServiceNetworkError,
   PreflightError,
   TAO_COM_VALIDATOR_HOTKEYS,
+  TERMINAL_ORDER_STATUSES,
   type AuthorOrderRequest,
   type InstructionSigner,
 } from "../src/index.js";
@@ -266,6 +267,61 @@ describe("getOrder / cancelOrder", () => {
     const error = await client.cancelOrder("ord_123").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(OrderServiceError);
     expect(error).toMatchObject({ status: 409, code: "cancel-not-allowed", requestId: "req-1" });
+  });
+});
+
+describe("closeOrder", () => {
+  const amount = (value: string) => ({ value, currency: NATIVE });
+  const closeResponse = () =>
+    hal(
+      200,
+      {
+        _links: {
+          self: { href: `${BASE}/orders/v2/orders/ord_123/close` },
+          instruction: { href: `${BASE}/orders/v2/orders/ord_123/components` },
+        },
+        instruction,
+        quote: {
+          alphaBoughtBack: amount("5"),
+          cost: amount("4"),
+          maxTaoIn: amount("6"),
+          interest: amount("1"),
+          refund: amount("2"),
+          limitPrice: 0.05,
+          fees: [],
+        },
+      },
+      { "x-provenance-token": "close-token" },
+    );
+
+  it("authors the close and hands it to submitComponent", async () => {
+    const { fetch, calls } = fakeFetch(closeResponse(), hal(201, orderResponse("SUBMITTED", false)));
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    const close = await client.closeOrder("ord_123", { limitPrice: 0.05 });
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.url.pathname).toBe("/orders/v2/orders/ord_123/close");
+    expect(calls[0]?.body).toEqual({ limitPrice: 0.05 });
+    expect(close).toMatchObject({ instruction, provenanceToken: "close-token", quote: { limitPrice: 0.05 } });
+
+    await client.submitComponent(close, { type: "sr25519", value: "0xabcd" });
+    expect(calls[1]?.url.pathname).toBe("/orders/v2/orders/ord_123/components");
+    expect(calls[1]?.headers.get("x-provenance-token")).toBe("close-token");
+  });
+
+  it("sends an empty object without a limitPrice", async () => {
+    const { fetch, calls } = fakeFetch(closeResponse());
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    await client.closeOrder("ord_123");
+    expect(calls[0]?.body).toEqual({});
+  });
+});
+
+describe("TERMINAL_ORDER_STATUSES", () => {
+  it("ends lending positions but not an ACTIVE one", () => {
+    expect([...TERMINAL_ORDER_STATUSES].sort()).toEqual(
+      ["CANCELLED", "CLOSED", "DEFAULTED", "EXPIRED", "FAILED", "FILLED", "SETTLED"],
+    );
+    expect(TERMINAL_ORDER_STATUSES).not.toContain("ACTIVE");
   });
 });
 
