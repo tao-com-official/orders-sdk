@@ -8,6 +8,7 @@ import {
   PreflightError,
   TAO_COM_VALIDATOR_HOTKEYS,
   TERMINAL_ORDER_STATUSES,
+  UnexpectedResponseError,
   type AuthorOrderRequest,
   type InstructionSigner,
   type SignedInstruction,
@@ -307,6 +308,27 @@ describe("closeOrder", () => {
     await client.submitComponent(close, { type: "sr25519", value: "0xabcd" });
     expect(calls[1]?.url.pathname).toBe("/orders/v2/orders/ord_123/components");
     expect(calls[1]?.headers.get("x-provenance-token")).toBe("close-token");
+  });
+
+  it("rejects a limitPrice outside 0..1 before any request", async () => {
+    const { fetch } = fakeFetch();
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    await expect(client.closeOrder("ord_123", { limitPrice: 5 })).rejects.toThrow(RangeError);
+    await expect(client.closeOrder("ord_123", { limitPrice: Number.NaN })).rejects.toThrow(RangeError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a close answer without its quote or provenance token", async () => {
+    const answer = (body: Record<string, unknown>, headers: Record<string, string>) => hal(200, body, headers);
+    const full = (await closeResponse().json()) as Record<string, unknown>;
+    const { quote: _quote, ...noQuote } = full;
+    const { fetch } = fakeFetch(
+      answer(noQuote, { "x-provenance-token": "close-token" }),
+      answer(full, {}),
+    );
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    await expect(client.closeOrder("ord_123")).rejects.toThrow(UnexpectedResponseError);
+    await expect(client.closeOrder("ord_123")).rejects.toThrow(UnexpectedResponseError);
   });
 
   it("submits an mldsa65-signed close (the key class that signed the open)", async () => {

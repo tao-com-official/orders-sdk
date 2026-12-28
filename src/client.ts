@@ -195,6 +195,15 @@ function assertAmounts(request: AuthorRequest, limit: LimitInput | undefined): v
   }
 }
 
+/** A lending order names its kind, and the key class that will sign when it is not sr25519. */
+function lendingFields(request: AuthorRequest) {
+  if (!("type" in request)) return {};
+  return {
+    type: request.type,
+    ...(request.signatureType !== undefined ? { signatureType: request.signatureType } : {}),
+  };
+}
+
 function wireLeg(
   leg: { currency: string; amount?: Amount; address?: string; limitPrice?: number },
   name: "source" | "destination",
@@ -281,14 +290,11 @@ export class OrderServiceClient {
       path: `${BASE}/order-intents`,
       authenticated: true,
       body: {
-        ...("type" in request ? { type: request.type } : {}),
+        ...lendingFields(request),
         source: wireLeg(request.source, "source"),
         destination: wireLeg(request.destination, "destination"),
         signerAddress: request.signerAddress,
         ...(limit !== undefined ? { limit: wireLimit(limit) } : {}),
-        ...("signatureType" in request && request.signatureType !== undefined
-          ? { signatureType: request.signatureType }
-          : {}),
       },
     });
     const provenanceToken = headers.get("x-provenance-token");
@@ -400,7 +406,7 @@ export class OrderServiceClient {
       method: "POST",
       path: `${BASE}/orders/${encodeURIComponent(orderId)}/close`,
       authenticated: true,
-      body: options.limitPrice !== undefined ? { limitPrice: options.limitPrice } : {},
+      body: options.limitPrice !== undefined ? { limitPrice: wireSlippage(options.limitPrice, "limitPrice") } : {},
     });
     const next = nextSignatureOf(response);
     const quote = response.body.quote;
