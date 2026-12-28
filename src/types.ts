@@ -19,11 +19,32 @@ export const MARKET_ORDER_TYPES = [
 ] as const;
 export type MarketOrderType = (typeof MARKET_ORDER_TYPES)[number];
 
+/** Order types of `BITTENSOR_LENDING`: one position each. `buy_long` ships after `short`. */
+export const LENDING_ORDER_TYPES = ["short", "buy_long"] as const;
+export type LendingOrderType = (typeof LENDING_ORDER_TYPES)[number];
+
+/** Any order type an order can read. */
+export type OrderType = MarketOrderType | LendingOrderType;
+
 /** The statuses `listOrders` can filter by. */
-export type ListableOrderStatus = "OPEN" | "SUBMITTED" | "FILLED" | "FAILED" | "CANCELLED" | "EXPIRED";
+export type ListableOrderStatus =
+  | "OPEN"
+  | "SUBMITTED"
+  | "FILLED"
+  | "FAILED"
+  | "CANCELLED"
+  | "EXPIRED"
+  /** A lending position the chain opened. Not final: the owner can close it. */
+  | "ACTIVE"
+  /** A lending position the owner closed. */
+  | "CLOSED"
+  /** A lending position the chain closed because its collateral no longer covered it. */
+  | "DEFAULTED"
+  /** A lending position the chain settled when its subnet dissolved. */
+  | "SETTLED";
 
 /**
- * An order's status. Besides the five lifecycle statuses, the service stores whatever the matcher
+ * An order's status. Besides the lifecycle statuses, the service stores whatever the matcher
  * last reported, so an order can also read `CLAIMED` (the matcher picked it up), `ACCEPTED` (the
  * network accepted the transaction; it is not final yet) or `ERROR` (the matcher hit an error;
  * see the event's `failureReason`). `FILLED` and `FAILED` are the on-chain outcomes.
@@ -31,9 +52,17 @@ export type ListableOrderStatus = "OPEN" | "SUBMITTED" | "FILLED" | "FAILED" | "
 export type OrderStatus = ListableOrderStatus | "PENDING_SIGNATURES" | "CLAIMED" | "ACCEPTED" | "ERROR";
 
 /** Statuses an order does not leave. Anything else may still change: poll it. */
-export const TERMINAL_ORDER_STATUSES: readonly OrderStatus[] = ["FILLED", "FAILED", "CANCELLED", "EXPIRED"];
+export const TERMINAL_ORDER_STATUSES: readonly OrderStatus[] = [
+  "FILLED",
+  "FAILED",
+  "CANCELLED",
+  "EXPIRED",
+  "CLOSED",
+  "DEFAULTED",
+  "SETTLED",
+];
 
-export type OrderCategory = "BITTENSOR_LIMIT" | "BITTENSOR_MARKET" | "CROSS_CHAIN";
+export type OrderCategory = "BITTENSOR_LIMIT" | "BITTENSOR_MARKET" | "CROSS_CHAIN" | "BITTENSOR_LENDING";
 
 export type CurrencyAmount = { value: string; currency: string };
 
@@ -127,12 +156,27 @@ export interface AuthorLimitOrderRequest {
   limit: LimitInput;
 }
 
-export type ComponentRole = "SINGLE" | "ENTRY" | "STOP_LOSS" | "TAKE_PROFIT";
+/**
+ * A lending order to author (`short`). The user gives the collateral only, in `source.amount` (TAO).
+ * `destination` is the subnet's alpha, with its hotkey; `destination.limitPrice` (the slippage, a
+ * fraction strictly between 0 and 1) is required. `signatureType` is the class of key that will
+ * sign (default `sr25519`): register and close must be signed with that class.
+ */
+export interface AuthorLendingOrderRequest {
+  type: LendingOrderType;
+  signerAddress: string;
+  source: OrderLegInput & { amount: Amount };
+  destination: OrderLegInput & { amount?: never; limitPrice: number };
+  signatureType?: SignatureType;
+}
+
+/** A lending order has an `OPEN` component and, once the owner closes it, a `CLOSE` one. */
+export type ComponentRole = "SINGLE" | "ENTRY" | "STOP_LOSS" | "TAKE_PROFIT" | "OPEN" | "CLOSE";
 
 /** One part of a limit order or plan, in `Order._embedded.components`. */
 export interface OrderComponent {
   role: ComponentRole;
-  type: MarketOrderType;
+  type: OrderType;
   status: OrderStatus;
   source: { currency: string; amount?: string; address?: string };
   destination: { currency: string; amount?: string; address?: string };
@@ -209,13 +253,15 @@ export type Instruction = RawInstruction | SubstrateExtrinsicInstruction;
 
 /** The order envelope. Authored by the service, repeated verbatim on register. */
 export interface OrderEnvelope {
-  type: MarketOrderType;
+  type: MarketOrderType | LendingOrderType;
   source: { currency: string; amount: string; address?: string; limitPrice?: number };
   /** `amount` is set on a receive-side order: the amount asked for. */
   destination: { currency: string; amount?: string; address?: string; limitPrice?: number };
   signerAddress: string;
   /** Set on a limit order or plan: the limit as the service resolved it. */
   limit?: OrderLimit;
+  /** Set on a lending order: the terms the signed open call must match. Integers as strings. */
+  lending?: { collateral: string; alphaShorted: string; minTaoOut: string };
 }
 
 export interface EstimatedFee {
@@ -298,8 +344,11 @@ export interface AuthoredOrder {
 
 // ---- register / read -------------------------------------------------------
 
-/** The signature schemes the service accepts. `ed25519` is what a Ledger signs with. */
-export type SignatureType = "sr25519" | "ed25519";
+/**
+ * The signature schemes the service accepts. `ed25519` is what a Ledger signs with; `mldsa65` is
+ * ML-DSA. A lending close is signed with the same class as its open.
+ */
+export type SignatureType = "sr25519" | "ed25519" | "mldsa65";
 
 export interface SignedInstruction {
   type: SignatureType;
@@ -327,6 +376,8 @@ export type OrderEventType =
   | "CLAIMED"
   | "ACCEPTED"
   | "ERROR"
+  /** A chain event of a lending position that no extrinsic of the owner made. */
+  | "POSITION_EVENT"
   | "transaction_appended";
 
 export interface OrderEvent {
@@ -341,7 +392,11 @@ export interface OrderEvent {
 
 export interface OrderItem {
   amount: CurrencyAmount;
-  itemKind: "BUY" | "SELL" | "FEE";
+  /**
+   * `COLLATERAL` is what a lending open locks, `COLLATERAL_RETURNED` what the chain gives back when
+   * the position ends, and `INTEREST` what the chain charges an open position.
+   */
+  itemKind: "BUY" | "SELL" | "FEE" | "COLLATERAL" | "COLLATERAL_RETURNED" | "INTEREST";
   feeType?: FeeType;
   secondaryAmount?: CurrencyAmount;
 }
@@ -349,7 +404,7 @@ export interface OrderItem {
 export interface Order {
   /** Parsed from `_links.self`. */
   id: string;
-  type: MarketOrderType;
+  type: OrderType;
   status: OrderStatus;
   source: { currency: string; amount?: string; address?: string; limitPrice?: number };
   destination: { currency: string; amount?: string; address?: string; limitPrice?: number };
@@ -360,16 +415,32 @@ export interface Order {
   limit?: OrderLimit;
   createdAt: string;
   updatedAt: string;
-  _links: { self: HalLink; cancel?: HalLink; instruction?: HalLink };
+  /** `close`: a lending order the owner may close now (`closeOrder`). */
+  _links: { self: HalLink; cancel?: HalLink; close?: HalLink; instruction?: HalLink };
   /** Limit orders and plans: one entry per component. */
   _embedded?: { components?: OrderComponent[] };
   /** Set while the plan is `PENDING_SIGNATURES`. */
   nextSignature?: NextSignature;
 }
 
+/** What closing a lending position is quoted to do. Amounts are rao of their currency. */
+export interface CloseQuote {
+  alphaBoughtBack: CurrencyAmount;
+  cost: CurrencyAmount;
+  maxTaoIn: CurrencyAmount;
+  interest: CurrencyAmount;
+  refund: CurrencyAmount;
+  /** The buy-back's slippage, a fraction. */
+  limitPrice: number;
+  fees: EstimatedFee[];
+}
+
+/** The close to sign: pass it to `submitComponent` with the signature. */
+export type CloseIntent = NextSignature & { quote: CloseQuote };
+
 export interface OrderSummary {
   id: string;
-  type: MarketOrderType;
+  type: OrderType;
   status: OrderStatus;
   source: { currency: string; amount: string };
   destination: { currency: string; amount?: string };
@@ -381,8 +452,11 @@ export interface OrderSummary {
 
 export interface ListOrdersParams {
   status?: ListableOrderStatus;
-  orderType?: MarketOrderType;
-  /** Defaults to `BITTENSOR_MARKET`. `BITTENSOR_LIMIT` lists limit orders and plans. */
+  orderType?: OrderType;
+  /**
+   * Defaults to `BITTENSOR_MARKET`. `BITTENSOR_LIMIT` lists limit orders and plans,
+   * `BITTENSOR_LENDING` lending positions.
+   */
   orderCategory?: OrderCategory;
   /** 1..100. Server default is 50. */
   limit?: number;
@@ -486,6 +560,10 @@ export type TransactionStatus =
   | "FAILED"
   | "CANCELLED"
   | "EXPIRED"
+  | "ACTIVE"
+  | "CLOSED"
+  | "DEFAULTED"
+  | "SETTLED"
   | "UNKNOWN";
 
 /** One row of an account's activity: an order-service order or another on-chain transaction. */

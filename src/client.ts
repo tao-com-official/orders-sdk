@@ -5,7 +5,10 @@ import type {
   AuthoredOrder,
   AuthoredQuote,
   AuthorLimitOrderRequest,
+  AuthorLendingOrderRequest,
   AuthorOrderRequest,
+  CloseIntent,
+  CloseQuote,
   LimitInput,
   ListTransactionsParams,
   NextSignature,
@@ -163,8 +166,20 @@ function registerEnvelope(order: OrderEnvelope): OrderEnvelope {
   return { ...order, limit: { ...chosen, ...legs } };
 }
 
-/** Exactly one amount on a market order; a limit order spends `source.amount`, except a Profit Lock. */
-function assertAmounts(request: AuthorOrderRequest | AuthorLimitOrderRequest, limit: LimitInput | undefined): void {
+type AuthorRequest = AuthorOrderRequest | AuthorLimitOrderRequest | AuthorLendingOrderRequest;
+
+/**
+ * Exactly one amount on a market order; a limit order spends `source.amount`, except a Profit Lock;
+ * a lending order takes `source.amount` only, and `destination.limitPrice`.
+ */
+function assertAmounts(request: AuthorRequest, limit: LimitInput | undefined): void {
+  if ("type" in request) {
+    if (request.source.amount === undefined || request.destination.amount !== undefined) {
+      throw new RangeError("A lending order takes the collateral only, in source.amount");
+    }
+    if (request.destination.limitPrice === undefined) throw new RangeError("A lending order needs destination.limitPrice");
+    return;
+  }
   if (limit === undefined) {
     if ((request.source.amount === undefined) === (request.destination.amount === undefined)) {
       throw new RangeError("Set exactly one of source.amount or destination.amount");
@@ -179,6 +194,15 @@ function assertAmounts(request: AuthorOrderRequest | AuthorLimitOrderRequest, li
         : "A limit order needs source.amount",
     );
   }
+}
+
+/** A lending order names its kind, and the key class that will sign when it is not sr25519. */
+function lendingFields(request: AuthorRequest) {
+  if (!("type" in request)) return {};
+  return {
+    type: request.type,
+    ...(request.signatureType !== undefined ? { signatureType: request.signatureType } : {}),
+  };
 }
 
 function wireLeg(
@@ -245,12 +269,13 @@ export class OrderServiceClient {
   }
 
   /**
-   * Ask the service for the unsigned instruction. Market order: no `limit` is sent.
+   * Ask the service for the unsigned instruction. Market order: no `limit` is sent. Lending
+   * order: `type` (and `signatureType`, if set) is sent; the returned `order.lending` is registered as is.
    * Sign `instruction`, then call `registerOrder` with the returned `order` and `provenanceToken`.
    * With `destination.amount` (receive-side) the returned `order.source.amount` is the solved
    * amount the signed instruction spends.
    */
-  async authorOrder(input: AuthorOrderRequest | AuthorLimitOrderRequest): Promise<AuthoredOrder> {
+  async authorOrder(input: AuthorRequest): Promise<AuthoredOrder> {
     const request = this.withHotkey(input);
     const limit = "limit" in request ? request.limit : undefined;
     assertAmounts(request, limit);
@@ -266,6 +291,7 @@ export class OrderServiceClient {
       path: `${BASE}/order-intents`,
       authenticated: true,
       body: {
+        ...lendingFields(request),
         source: wireLeg(request.source, "source"),
         destination: wireLeg(request.destination, "destination"),
         signerAddress: request.signerAddress,
@@ -369,6 +395,28 @@ export class OrderServiceClient {
       body: {},
     });
     return withId(body);
+  }
+
+  /**
+   * Author the close of a lending order the owner may close now (`_links.close`). Writes nothing:
+   * sign `instruction` and pass the result to `submitComponent`. `limitPrice` is the buy-back's
+   * slippage, a fraction; absent, the open's. Otherwise throws `close-not-allowed`.
+   */
+  async closeOrder(orderId: string, options: { limitPrice?: number } = {}): Promise<CloseIntent> {
+    const response = await this.http.request<OrderBody & { quote?: CloseQuote }>({
+      method: "POST",
+      path: `${BASE}/orders/${encodeURIComponent(orderId)}/close`,
+      authenticated: true,
+      body: options.limitPrice !== undefined ? { limitPrice: wireSlippage(options.limitPrice, "limitPrice") } : {},
+    });
+    const next = nextSignatureOf(response);
+    const quote = response.body.quote;
+    if (next === undefined || quote === undefined) {
+      throw new UnexpectedResponseError(
+        "order service answered the close without its instruction, link, quote or X-Provenance-Token",
+      );
+    }
+    return { ...next, quote };
   }
 
   /** The caller's orders, newest page first as the service orders them. Market orders by default. */
@@ -525,7 +573,7 @@ export class OrderServiceClient {
    * swap), else the client default. Legs that already carry an address are left alone, so two
    * different hotkeys stay different (a move between validators).
    */
-  private withHotkey<T extends AuthorOrderRequest | AuthorLimitOrderRequest>(request: T): T {
+  private withHotkey<T extends AuthorRequest>(request: T): T {
     const isAlpha = (currency: string) => currency.includes(":alpha:");
     if (
       (!isAlpha(request.source.currency) || request.source.address !== undefined) &&

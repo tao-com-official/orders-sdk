@@ -7,8 +7,11 @@ import {
   OrderServiceNetworkError,
   PreflightError,
   TAO_COM_VALIDATOR_HOTKEYS,
+  TERMINAL_ORDER_STATUSES,
+  UnexpectedResponseError,
   type AuthorOrderRequest,
   type InstructionSigner,
+  type SignedInstruction,
 } from "../src/index.js";
 
 const BASE = "https://orders.test";
@@ -266,6 +269,170 @@ describe("getOrder / cancelOrder", () => {
     const error = await client.cancelOrder("ord_123").catch((e: unknown) => e);
     expect(error).toBeInstanceOf(OrderServiceError);
     expect(error).toMatchObject({ status: 409, code: "cancel-not-allowed", requestId: "req-1" });
+  });
+});
+
+describe("closeOrder", () => {
+  const amount = (value: string) => ({ value, currency: NATIVE });
+  const closeResponse = () =>
+    hal(
+      200,
+      {
+        _links: {
+          self: { href: `${BASE}/orders/v2/orders/ord_123/close` },
+          instruction: { href: `${BASE}/orders/v2/orders/ord_123/components` },
+        },
+        instruction,
+        quote: {
+          alphaBoughtBack: amount("5"),
+          cost: amount("4"),
+          maxTaoIn: amount("6"),
+          interest: amount("1"),
+          refund: amount("2"),
+          limitPrice: 0.05,
+          fees: [],
+        },
+      },
+      { "x-provenance-token": "close-token" },
+    );
+
+  it("authors the close and hands it to submitComponent", async () => {
+    const { fetch, calls } = fakeFetch(closeResponse(), hal(201, orderResponse("SUBMITTED", false)));
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    const close = await client.closeOrder("ord_123", { limitPrice: 0.05 });
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.url.pathname).toBe("/orders/v2/orders/ord_123/close");
+    expect(calls[0]?.body).toEqual({ limitPrice: 0.05 });
+    expect(close).toMatchObject({ instruction, provenanceToken: "close-token", quote: { limitPrice: 0.05 } });
+
+    await client.submitComponent(close, { type: "sr25519", value: "0xabcd" });
+    expect(calls[1]?.url.pathname).toBe("/orders/v2/orders/ord_123/components");
+    expect(calls[1]?.headers.get("x-provenance-token")).toBe("close-token");
+  });
+
+  it("rejects a limitPrice outside 0..1 before any request", async () => {
+    const { fetch } = fakeFetch();
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    await expect(client.closeOrder("ord_123", { limitPrice: 5 })).rejects.toThrow(RangeError);
+    await expect(client.closeOrder("ord_123", { limitPrice: Number.NaN })).rejects.toThrow(RangeError);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("rejects a close answer without its quote or provenance token", async () => {
+    const answer = (body: Record<string, unknown>, headers: Record<string, string>) => hal(200, body, headers);
+    const full = (await closeResponse().json()) as Record<string, unknown>;
+    const { quote: _quote, ...noQuote } = full;
+    const { fetch } = fakeFetch(
+      answer(noQuote, { "x-provenance-token": "close-token" }),
+      answer(full, {}),
+    );
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    await expect(client.closeOrder("ord_123")).rejects.toThrow(UnexpectedResponseError);
+    await expect(client.closeOrder("ord_123")).rejects.toThrow(UnexpectedResponseError);
+  });
+
+  it("submits an mldsa65-signed close (the key class that signed the open)", async () => {
+    const { fetch, calls } = fakeFetch(closeResponse(), hal(201, orderResponse("SUBMITTED", false)));
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    const close = await client.closeOrder("ord_123");
+    const signed: SignedInstruction = { type: "mldsa65", value: "0xabcd" };
+    await client.submitComponent(close, signed);
+    expect((calls[1]?.body as { signedInstruction: unknown }).signedInstruction).toEqual(signed);
+  });
+
+  it("sends an empty object without a limitPrice", async () => {
+    const { fetch, calls } = fakeFetch(closeResponse());
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    await client.closeOrder("ord_123");
+    expect(calls[0]?.body).toEqual({});
+  });
+});
+
+describe("lending orders: author and register", () => {
+  const SN7 = "urn:bittensor:mainnet:alpha:7";
+  const lending = { collateral: "990000000", alphaShorted: "42000000000", minTaoOut: "985000000" };
+  const shortEnvelope = {
+    type: "short",
+    source: { currency: NATIVE, amount: "1000000000" },
+    destination: { currency: SN7, address: HOTKEY, limitPrice: 0.05 },
+    signerAddress: SIGNER,
+    lending,
+  };
+  const shortAuthorResponse = () =>
+    hal(
+      200,
+      { _links: { instruction: { href: `${BASE}/orders/v2/orders` } }, order: shortEnvelope, instruction },
+      { "x-provenance-token": "short-token" },
+    );
+
+  it("sends type and signatureType with no limit, and registers the lending terms verbatim", async () => {
+    const { fetch, calls } = fakeFetch(shortAuthorResponse(), hal(201, orderResponse("SUBMITTED", false)));
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    const authored = await client.authorOrder({
+      type: "short",
+      source: { currency: NATIVE, amount: 1_000_000_000n },
+      destination: { currency: SN7, address: HOTKEY, limitPrice: 0.05 },
+      signerAddress: SIGNER,
+      signatureType: "mldsa65",
+    });
+    expect(calls[0]?.url.pathname).toBe("/orders/v2/order-intents");
+    expect(calls[0]?.body).toEqual({
+      type: "short",
+      source: { currency: NATIVE, amount: "1000000000" },
+      destination: { currency: SN7, address: HOTKEY, limitPrice: 0.05 },
+      signerAddress: SIGNER,
+      signatureType: "mldsa65",
+    });
+    expect(authored.order.lending).toEqual(lending);
+
+    const mldsaSigner: InstructionSigner = async () => ({ type: "mldsa65", value: "0xbeef" });
+    await client.submitAuthored(authored, { signer: mldsaSigner });
+    expect(calls[1]?.headers.get("x-provenance-token")).toBe("short-token");
+    expect(calls[1]?.body).toMatchObject({
+      order: shortEnvelope,
+      signedInstruction: { type: "mldsa65", value: "0xbeef" },
+    });
+  });
+
+  it("takes the collateral only, in source.amount, before any request", async () => {
+    const { fetch } = fakeFetch();
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    const destination = { currency: SN7, address: HOTKEY, limitPrice: 0.05 };
+    await expect(
+      client.authorOrder({ type: "short", source: { currency: NATIVE }, destination, signerAddress: SIGNER } as never),
+    ).rejects.toThrow(/collateral only, in source.amount/);
+    await expect(
+      client.authorOrder({
+        type: "short",
+        source: { currency: NATIVE, amount: 1n },
+        destination: { ...destination, amount: 1n },
+        signerAddress: SIGNER,
+      } as never),
+    ).rejects.toThrow(/collateral only, in source.amount/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("requires destination.limitPrice before any request", async () => {
+    const { fetch } = fakeFetch();
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    await expect(
+      client.authorOrder({
+        type: "short",
+        source: { currency: NATIVE, amount: 1n },
+        destination: { currency: SN7, address: HOTKEY },
+        signerAddress: SIGNER,
+      } as never),
+    ).rejects.toThrow(/destination.limitPrice/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("TERMINAL_ORDER_STATUSES", () => {
+  it("ends lending positions but not an ACTIVE one", () => {
+    expect([...TERMINAL_ORDER_STATUSES].sort()).toEqual(
+      ["CANCELLED", "CLOSED", "DEFAULTED", "EXPIRED", "FAILED", "FILLED", "SETTLED"],
+    );
+    expect(TERMINAL_ORDER_STATUSES).not.toContain("ACTIVE");
   });
 });
 
