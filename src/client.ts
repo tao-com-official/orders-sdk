@@ -170,13 +170,14 @@ type AuthorRequest = AuthorOrderRequest | AuthorLimitOrderRequest | AuthorLendin
 
 /**
  * Exactly one amount on a market order; a limit order spends `source.amount`, except a Profit Lock;
- * a lending order takes `source.amount` only.
+ * a lending order takes `source.amount` only, and `destination.limitPrice`.
  */
 function assertAmounts(request: AuthorRequest, limit: LimitInput | undefined): void {
   if ("type" in request) {
     if (request.source.amount === undefined || request.destination.amount !== undefined) {
       throw new RangeError("A lending order takes the collateral only, in source.amount");
     }
+    if (request.destination.limitPrice === undefined) throw new RangeError("A lending order needs destination.limitPrice");
     return;
   }
   if (limit === undefined) {

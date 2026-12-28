@@ -411,6 +411,20 @@ describe("lending orders: author and register", () => {
     ).rejects.toThrow(/collateral only, in source.amount/);
     expect(fetch).not.toHaveBeenCalled();
   });
+
+  it("requires destination.limitPrice before any request", async () => {
+    const { fetch } = fakeFetch();
+    const client = new OrderServiceClient({ baseUrl: BASE, auth: "jwt", fetch });
+    await expect(
+      client.authorOrder({
+        type: "short",
+        source: { currency: NATIVE, amount: 1n },
+        destination: { currency: SN7, address: HOTKEY },
+        signerAddress: SIGNER,
+      } as never),
+    ).rejects.toThrow(/destination.limitPrice/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
 });
 
 describe("TERMINAL_ORDER_STATUSES", () => {
