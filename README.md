@@ -274,6 +274,18 @@ while (page.nextCursor) page = await client.listOrders({ cursor: page.nextCursor
 
 `listOrders` also filters by `orderType` and `orderCategory` and returns `{ orders, nextCursor, prevCursor }`. It can filter by `OPEN`, `SUBMITTED`, `FILLED`, `FAILED`, `CANCELLED`, `EXPIRED`, `ACTIVE`, `CLOSED`, `DEFAULTED` and `SETTLED`. It lists market orders unless you pass `orderCategory: "BITTENSOR_LIMIT"` (limit orders and plans) or `"BITTENSOR_LENDING"` (lending positions, `short` and `buy_long`).
 
+A short is authored like a market order, with `type: "short"` and the collateral in `source.amount` (TAO). `destination` is the subnet's alpha with its hotkey, and `destination.limitPrice` (the slippage) is required. The authored `order.lending` holds the terms; `submitAuthored` (or `registerOrder` with the authored `order`) sends them back verbatim. Pass `signatureType: "mldsa65"` when an ML-DSA key will sign: the open and the close must be signed with the class the order was authored for.
+
+```ts
+const authored = await client.authorOrder({
+  type: "short",
+  signerAddress: coldkey,
+  source: { currency: "urn:bittensor:mainnet:native", amount: 1_000_000_000n },   // 1 TAO collateral
+  destination: { currency: "urn:bittensor:mainnet:alpha:64", address: hotkey, limitPrice: 0.05 },
+});
+const order = await client.submitAuthored(authored, { signer: signInstruction });   // ACTIVE once the chain opens it
+```
+
 A lending order the owner may close now carries `_links.close`. Closing is author, then sign:
 
 ```ts

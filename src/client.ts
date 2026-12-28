@@ -5,6 +5,7 @@ import type {
   AuthoredOrder,
   AuthoredQuote,
   AuthorLimitOrderRequest,
+  AuthorLendingOrderRequest,
   AuthorOrderRequest,
   CloseIntent,
   CloseQuote,
@@ -165,8 +166,19 @@ function registerEnvelope(order: OrderEnvelope): OrderEnvelope {
   return { ...order, limit: { ...chosen, ...legs } };
 }
 
-/** Exactly one amount on a market order; a limit order spends `source.amount`, except a Profit Lock. */
-function assertAmounts(request: AuthorOrderRequest | AuthorLimitOrderRequest, limit: LimitInput | undefined): void {
+type AuthorRequest = AuthorOrderRequest | AuthorLimitOrderRequest | AuthorLendingOrderRequest;
+
+/**
+ * Exactly one amount on a market order; a limit order spends `source.amount`, except a Profit Lock;
+ * a lending order takes `source.amount` only.
+ */
+function assertAmounts(request: AuthorRequest, limit: LimitInput | undefined): void {
+  if ("type" in request) {
+    if (request.source.amount === undefined || request.destination.amount !== undefined) {
+      throw new RangeError("A lending order takes the collateral only, in source.amount");
+    }
+    return;
+  }
   if (limit === undefined) {
     if ((request.source.amount === undefined) === (request.destination.amount === undefined)) {
       throw new RangeError("Set exactly one of source.amount or destination.amount");
@@ -247,12 +259,13 @@ export class OrderServiceClient {
   }
 
   /**
-   * Ask the service for the unsigned instruction. Market order: no `limit` is sent.
+   * Ask the service for the unsigned instruction. Market order: no `limit` is sent. Lending
+   * order: `type` (and `signatureType`, if set) is sent; the returned `order.lending` is registered as is.
    * Sign `instruction`, then call `registerOrder` with the returned `order` and `provenanceToken`.
    * With `destination.amount` (receive-side) the returned `order.source.amount` is the solved
    * amount the signed instruction spends.
    */
-  async authorOrder(input: AuthorOrderRequest | AuthorLimitOrderRequest): Promise<AuthoredOrder> {
+  async authorOrder(input: AuthorRequest): Promise<AuthoredOrder> {
     const request = this.withHotkey(input);
     const limit = "limit" in request ? request.limit : undefined;
     assertAmounts(request, limit);
@@ -268,10 +281,14 @@ export class OrderServiceClient {
       path: `${BASE}/order-intents`,
       authenticated: true,
       body: {
+        ...("type" in request ? { type: request.type } : {}),
         source: wireLeg(request.source, "source"),
         destination: wireLeg(request.destination, "destination"),
         signerAddress: request.signerAddress,
         ...(limit !== undefined ? { limit: wireLimit(limit) } : {}),
+        ...("signatureType" in request && request.signatureType !== undefined
+          ? { signatureType: request.signatureType }
+          : {}),
       },
     });
     const provenanceToken = headers.get("x-provenance-token");
@@ -549,7 +566,7 @@ export class OrderServiceClient {
    * swap), else the client default. Legs that already carry an address are left alone, so two
    * different hotkeys stay different (a move between validators).
    */
-  private withHotkey<T extends AuthorOrderRequest | AuthorLimitOrderRequest>(request: T): T {
+  private withHotkey<T extends AuthorRequest>(request: T): T {
     const isAlpha = (currency: string) => currency.includes(":alpha:");
     if (
       (!isAlpha(request.source.currency) || request.source.address !== undefined) &&

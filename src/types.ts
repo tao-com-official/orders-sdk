@@ -156,6 +156,20 @@ export interface AuthorLimitOrderRequest {
   limit: LimitInput;
 }
 
+/**
+ * A lending order to author (`short`). The user gives the collateral only, in `source.amount` (TAO).
+ * `destination` is the subnet's alpha, with its hotkey; `destination.limitPrice` (the slippage, a
+ * fraction strictly between 0 and 1) is required. `signatureType` is the class of key that will
+ * sign (default `sr25519`): register and close must be signed with that class.
+ */
+export interface AuthorLendingOrderRequest {
+  type: LendingOrderType;
+  signerAddress: string;
+  source: OrderLegInput & { amount: Amount };
+  destination: OrderLegInput & { amount?: never; limitPrice: number };
+  signatureType?: SignatureType;
+}
+
 /** A lending order has an `OPEN` component and, once the owner closes it, a `CLOSE` one. */
 export type ComponentRole = "SINGLE" | "ENTRY" | "STOP_LOSS" | "TAKE_PROFIT" | "OPEN" | "CLOSE";
 
@@ -239,13 +253,15 @@ export type Instruction = RawInstruction | SubstrateExtrinsicInstruction;
 
 /** The order envelope. Authored by the service, repeated verbatim on register. */
 export interface OrderEnvelope {
-  type: MarketOrderType;
+  type: MarketOrderType | LendingOrderType;
   source: { currency: string; amount: string; address?: string; limitPrice?: number };
   /** `amount` is set on a receive-side order: the amount asked for. */
   destination: { currency: string; amount?: string; address?: string; limitPrice?: number };
   signerAddress: string;
   /** Set on a limit order or plan: the limit as the service resolved it. */
   limit?: OrderLimit;
+  /** Set on a lending order: the terms the signed open call must match. Integers as strings. */
+  lending?: { collateral: string; alphaShorted: string; minTaoOut: string };
 }
 
 export interface EstimatedFee {
@@ -328,8 +344,11 @@ export interface AuthoredOrder {
 
 // ---- register / read -------------------------------------------------------
 
-/** The signature schemes the service accepts. `ed25519` is what a Ledger signs with. */
-export type SignatureType = "sr25519" | "ed25519";
+/**
+ * The signature schemes the service accepts. `ed25519` is what a Ledger signs with; `mldsa65` is
+ * ML-DSA. A lending close is signed with the same class as its open.
+ */
+export type SignatureType = "sr25519" | "ed25519" | "mldsa65";
 
 export interface SignedInstruction {
   type: SignatureType;
